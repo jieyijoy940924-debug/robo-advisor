@@ -16,33 +16,37 @@ from sklearn.ensemble import RandomForestRegressor
 # ==========================================
 st.set_page_config(page_title="全品項 AI 智慧理財機器人", page_icon="📈", layout="wide")
 
-# 統一所有按鈕樣式（側邊欄、主畫面、下載按鈕一致）
+# 統一所有按鈕樣式（側邊欄、主畫面、下載按鈕完全一致）
 st.markdown(
     """
     <style>
-    .stButton > button, .stDownloadButton > button,
-    [data-testid="stSidebar"] .stButton > button {
-        width: 100%;
-        min-height: 3rem;
-        padding: 0.6rem 1rem;
-        border-radius: 12px;
-        border: 1px solid #2563eb;
-        background-color: #2563eb;
-        color: #ffffff;
-        font-size: 1rem;
-        font-weight: 600;
-        line-height: 1.4;
-        white-space: normal;
+    div[data-testid="stButton"] > button,
+    div[data-testid="stDownloadButton"] > button,
+    button[data-testid^="baseButton"] {
+        width: 100% !important;
+        min-height: 3.25rem !important;
+        padding: 0.65rem 1rem !important;
+        border-radius: 12px !important;
+        border: 1px solid #2563eb !important;
+        background-color: #2563eb !important;
+        color: #ffffff !important;
+        font-size: 1.05rem !important;
+        font-weight: 600 !important;
+        line-height: 1.4 !important;
+        white-space: normal !important;
     }
-    .stButton > button:hover, .stDownloadButton > button:hover,
-    [data-testid="stSidebar"] .stButton > button:hover {
-        background-color: #1d4ed8;
-        border-color: #1d4ed8;
-        color: #ffffff;
+    div[data-testid="stButton"] > button:hover,
+    div[data-testid="stDownloadButton"] > button:hover,
+    button[data-testid^="baseButton"]:hover {
+        background-color: #1d4ed8 !important;
+        border-color: #1d4ed8 !important;
+        color: #ffffff !important;
     }
-    .stButton > button:focus, .stDownloadButton > button:focus {
-        box-shadow: 0 0 0 0.2rem rgba(37, 99, 235, 0.35);
-        color: #ffffff;
+    div[data-testid="stButton"] > button p,
+    div[data-testid="stDownloadButton"] > button p {
+        font-size: 1.05rem !important;
+        font-weight: 600 !important;
+        color: #ffffff !important;
     }
     </style>
     """,
@@ -398,7 +402,6 @@ def render_tradingview_widget(tv_symbol):
 # 4. 主畫面與互動流程控制
 # ==========================================
 st.title("🤖 台灣全品項 AI 智慧理財機器人")
-st.caption("結合多維度量化特徵、機器學習與 Black-Litterman 模型")
 
 if "initialized" not in st.session_state:
     st.session_state["initialized"] = False
@@ -410,7 +413,7 @@ if run_btn:
     st.session_state["initialized"] = True
 
 if not st.session_state["initialized"]:
-    st.info("👈 請在左側側邊欄填寫完整問卷（包含複選查詢特質與特殊指定標的），並點擊 **「執行 AI 配置與動態再平衡回測」** 以顯示資產配置與詳細標的健檢結果！")
+    st.info("👈 請在左側側邊欄填寫完整問卷，並點擊 **「執行 AI 配置與動態再平衡回測」** 以顯示資產配置與詳細標的健檢結果！")
 else:
     with st.spinner("正在執行 AI 多元資產配置與量化指標健檢計算中..."):
         lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol)
@@ -537,7 +540,7 @@ else:
     # 🌟 專區一：特殊指定標的獨立健檢與「完全由客戶自主決定」區
     # ==========================================================
     if questionnaire_forced_ticker.strip():
-        st.subheader(f"🔍 特殊指定標的獨立健檢報告（您在問卷中輸入的標的：{questionnaire_forced_ticker.strip().upper()}）")
+        st.subheader(f"🔍 特殊指定標的獨立健檢報告")
         forced_code_raw = questionnaire_forced_ticker.strip().upper()
         
         matched_row = df_universe[df_universe['code'] == forced_code_raw]
@@ -567,7 +570,7 @@ else:
                     f_ann_ret = f_ret.mean() * 252
                     f_ann_vol = f_ret.std() * np.sqrt(252)
                     
-                    st.info(f"**【指定標的量化數據評估】**\n- 代號：`{forced_code_raw}`\n- 近期年化報酬率：`{f_ann_ret*100:.2f}%`\n- 近期年化波動率（風險指標）：`{f_ann_vol*100:.2f}%`")
+                    st.info(f"**【指定標的量化數據評估】**\n- 代號：`{forced_code_raw}`\n- 近期年化報酬率：`{f_ann_ret*100:.2f}%`\n- 近期年化波動率：`{f_ann_vol*100:.2f}%`")
                     
                     st.markdown("---")
                     st.markdown("### 🛠️ 客戶自主決策區")
@@ -643,10 +646,10 @@ else:
                     s_ann_ret = s_ret.mean() * 252
                     s_ann_vol = s_ret.std() * np.sqrt(252)
                     
-                    st.info(f"**【歷史回測量化診斷】**\n- 近期年化報酬率：`{s_ann_ret*100:.2f}%`\n- 近期年化波動率（風險指標）：`{s_ann_vol*100:.2f}%`")
+                    st.info(f"**【歷史回測量化診斷】**\n- 近期年化報酬率：`{s_ann_ret*100:.2f}%`\n- 近期年化波動率：`{s_ann_vol*100:.2f}%`")
                     
                     st.markdown("---")
-                    st.markdown(f"**🎯 結合您的問卷設定（目標：{goal} / 期望報酬：{target_return_pct}%）評估：**")
+                    st.markdown(f"**🎯 結合您的問卷設定評估：**")
                     st.success(f"⚖️ **多維度綜合適配**：此標的符合您在問卷中勾選的複選篩選條件，具備良好的資產分散與互補效果。")
                     
                     st.markdown("---")
@@ -655,11 +658,9 @@ else:
                     if already_in:
                         st.success(f"📌 **此標的目前已納入您的 AI 資產配置組合中！**")
                     else:
-                        want_to_add = st.checkbox(f"將 **{chosen_trait_label.replace(chr(40), chr(32)).replace(chr(41), chr(32)).strip()}** 納入模型配置與回測", value=False)
-                        if want_to_add:
-                            if st.button("🔄 確認加入並重新執行最佳化與回測", width="stretch"):
-                                st.session_state["forced_add_ticker"] = chosen_trait_ticker
-                                st.rerun()
+                        if st.button(f"📥 將 {chosen_trait_label.replace(chr(40), chr(32)).replace(chr(41), chr(32)).strip()} 納入模型配置與回測", width="stretch"):
+                            st.session_state["forced_add_ticker"] = chosen_trait_ticker
+                            st.rerun()
             except Exception as e:
                 st.warning("無法載入該標的歷史數據。")
     else:
