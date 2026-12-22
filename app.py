@@ -272,7 +272,8 @@ def generate_ml_views(prices):
         df_feat['ret5'] = s.pct_change(5)
         df_feat['ma20'] = s.rolling(20).mean() / s - 1
         df_feat['vol20'] = s.pct_change().rolling(20).std()
-        df_feat['target'] = s.pct_change(20).shift(-20)
+        # 預測未來 60 個交易日（約一季，與每季再平衡節奏一致），不用 20 日短期走勢外推全年
+        df_feat['target'] = s.pct_change(60).shift(-60)
         df_feat = df_feat.dropna()
         
         if len(df_feat) < 60:
@@ -280,13 +281,14 @@ def generate_ml_views(prices):
         else:
             X = df_feat[['ret1', 'ret5', 'ma20', 'vol20']]
             y = df_feat['target']
+            # 時間序列切分：前 80% 訓練，後 20% 保留不參與訓練
             split = int(len(X) * 0.8)
             rf = RandomForestRegressor(n_estimators=50, random_state=SEED)
             rf.fit(X.iloc[:split], y.iloc[:split])
             ml_pred = float(rf.predict(X.iloc[-1:])[0])
             
-        # ML 預測的是未來 20 個交易日報酬，先年化再作為 BL 觀點 Q，期間與後驗報酬一致
-        bl_view_q = (1.0 + ml_pred) ** (252.0 / 20.0) - 1.0
+        # ML 預測的是未來 60 個交易日報酬，年化後作為 BL 觀點訊號，期間與後驗報酬一致
+        bl_view_q = (1.0 + ml_pred) ** (252.0 / 60.0) - 1.0
         bl_view_q = float(np.clip(bl_view_q, -0.30, 0.60))
         views_Q.append(bl_view_q)
             
@@ -302,6 +304,10 @@ def optimize_bl_portfolio(prices, lambda_val, P, Q):
     w_mkt = np.ones(n) / n
     
     Pi = lambda_val * np.dot(cov, w_mkt)
+    # ML 年化觀點只取相對強弱：以市場均衡報酬為錨，訊號偏離平均的部分打 25 折，
+    # 避免把 20 日短期走勢直接外推成全年報酬，導致債券觀點也衝到 15% 以上。
+    Q = Pi + 0.25 * (Q - np.mean(Q))
+    Q = np.clip(Q, -0.10, 0.35)
     tau = 0.05
     Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) + np.eye(n) * 1e-6
     
@@ -319,7 +325,7 @@ def optimize_bl_portfolio(prices, lambda_val, P, Q):
     cons = ({'type': 'eq', 'fun': lambda x: np.sum(x) - 1.0})
     bounds = tuple((0.0, 0.45) for _ in range(n))
     res = minimize(obj, w_mkt, method='SLSQP', bounds=bounds, constraints=cons)
-    return res.x, E_bl
+    return res.x, E_bl, Q
 
 def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval):
     dates = prices.index
@@ -451,7 +457,7 @@ else:
         benchmark_series = close_prices["0050.TW"] if "0050.TW" in close_prices.columns else price_assets.iloc[:, 0]
         
         P_views, Q_views = generate_ml_views(price_assets)
-        weights, E_bl = optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views)
+        weights, E_bl, Q_views = optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views)
         
         interval_map = {"每季 (約63日)": 63, "每半年 (約126日)": 126, "每年 (約252日)": 252}
         rebal_days = interval_map.get(rebalance_freq, 63)
@@ -695,7 +701,7 @@ else:
         df_ml = pd.DataFrame({
             "標的代號": res["valid_tickers"],
             "標的名稱": [res["name_map"].get(t, "") for t in res["valid_tickers"]],
-            "ML 預測年化觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
+            "ML 相對觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
             "Black-Litterman 後驗預期報酬": [f"{e*100:.2f}%" for e in res["E_bl"]]
         })
         st.dataframe(df_ml, use_container_width=True, hide_index=True)
