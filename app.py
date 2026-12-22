@@ -689,20 +689,11 @@ else:
 
     st.divider()
 
-    tab1, tab2, tab3 = st.tabs(["📜 完整交易紀錄帳本 (初始建倉與再平衡)", "🧠 機器學習與 BL 預測明細", "🔒 系統重現率驗證 (SHA-256)"])
+    tab1, tab3 = st.tabs(["📜 完整交易紀錄帳本 (初始建倉與再平衡)", "🔒 系統重現率驗證 (SHA-256)"])
 
     with tab1:
         st.markdown("下表記錄了投資組合自起始日起的 **初始建倉** 以及後續依照時間推移觸發的 **定期再平衡買賣記錄**：")
         st.dataframe(res["df_trades"][["交易日期", "交易類型", "標的代號", "標的名稱", "產品種類", "配置權重 (%)", "成交股數", "成交均價", "手續費 (TWD)"]], use_container_width=True, hide_index=True)
-
-    with tab2:
-        df_ml = pd.DataFrame({
-            "標的代號": res["valid_tickers"],
-            "標的名稱": [res["name_map"].get(t, "") for t in res["valid_tickers"]],
-            "ML 預測年化觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
-            "Black-Litterman 後驗預期報酬": [f"{e*100:.2f}%" for e in res["E_bl"]]
-        })
-        st.dataframe(df_ml, use_container_width=True, hide_index=True)
 
     with tab3:
         st.success("系統已鎖定隨機種子、Black-Litterman 觀點融合理論及動態資產分配引擎，確保每次執行的數位指紋百分之百一致。")
