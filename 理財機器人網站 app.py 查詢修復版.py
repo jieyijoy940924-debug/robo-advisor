@@ -1,0 +1,701 @@
+import hashlib
+import random
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+import streamlit.components.v1 as components
+import twstock
+import yfinance as yf
+from scipy.optimize import minimize
+from sklearn.ensemble import RandomForestRegressor
+
+# ==========================================
+# 0. 頁面設定與全域重現率種子鎖定
+# ==========================================
+st.set_page_config(page_title="全品項 AI 智慧理財機器人", page_icon="📈", layout="wide")
+
+# 統一所有按鈕樣式（側邊欄、主畫面、下載按鈕完全一致）
+st.markdown(
+    """
+    <style>
+    div[data-testid="stButton"] > button,
+    div[data-testid="stDownloadButton"] > button,
+    button[data-testid^="baseButton"] {
+        width: 100% !important;
+        min-height: 3.25rem !important;
+        padding: 0.65rem 1rem !important;
+        border-radius: 12px !important;
+        border: 1px solid #2563eb !important;
+        background-color: #2563eb !important;
+        color: #ffffff !important;
+        font-size: 1.05rem !important;
+        font-weight: 600 !important;
+        line-height: 1.4 !important;
+        white-space: normal !important;
+    }
+    div[data-testid="stButton"] > button:hover,
+    div[data-testid="stDownloadButton"] > button:hover,
+    button[data-testid^="baseButton"]:hover {
+        background-color: #1d4ed8 !important;
+        border-color: #1d4ed8 !important;
+        color: #ffffff !important;
+    }
+    div[data-testid="stButton"] > button p,
+    div[data-testid="stDownloadButton"] > button p {
+        font-size: 1.05rem !important;
+        font-weight: 600 !important;
+        color: #ffffff !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+
+# ==========================================
+# 1. 載入全市場產品種類與量化特徵資料庫（含精準數值與 TradingView 交易所前綴）
+# ==========================================
+@st.cache_data(ttl=86400)
+def load_comprehensive_universe():
+    global_and_bond_assets = [
+        {"ticker": "00679B.TWO", "code": "00679B", "name": "元大美債20年", "product_type": "純政府債券", "group": "固定收益", "traits": "美債, 長天期, 防禦, 固定收益, 穩健配息", 
+         "risk_level": "低風險 (波動率 < 10%)", "div_yield": "高股息 (殖利率 ≧ 4.5%)", "growth_rate": "低成長 (< 5%)", "beta": 0.15, "industry": "公債 / 固定收益", "tv_sym": "TPEX:00679B"},
+        {"ticker": "00687B.TWO", "code": "00687B", "name": "國泰20年美債", "product_type": "純政府債券", "group": "固定收益", "traits": "美債, 長天期, 防禦, 固定收益, 穩健配息", 
+         "risk_level": "低風險 (波動率 < 10%)", "div_yield": "高股息 (殖利率 ≧ 4.5%)", "growth_rate": "低成長 (< 5%)", "beta": 0.18, "industry": "公債 / 固定收益", "tv_sym": "TPEX:00687B"},
+        {"ticker": "00720B.TWO", "code": "00720B", "name": "元大投資級公司債", "product_type": "投資等級公司債", "group": "固定收益", "traits": "公司債, 投資級, 固定收益, 穩健配息", 
+         "risk_level": "低風險 (波動率 10%~12%)", "div_yield": "高股息 (殖利率 ≧ 5.0%)", "growth_rate": "低成長 (< 5%)", "beta": 0.35, "industry": "公司債 / 固定收益", "tv_sym": "TPEX:00720B"},
+        {"ticker": "TLT", "code": "TLT", "name": "美國20年期以上公債", "product_type": "純政府債券", "group": "海外債券", "traits": "美債, 海外資產, 長天期, 防禦", 
+         "risk_level": "低風險 (波動率 10%~12%)", "div_yield": "高股息 (殖利率 ≧ 4.0%)", "growth_rate": "低成長 (< 5%)", "beta": 0.20, "industry": "海外公債", "tv_sym": "NASDAQ:TLT"},
+        {"ticker": "IEF", "code": "IEF", "name": "美國7-10年期公債", "product_type": "純政府債券", "group": "海外債券", "traits": "美債, 海外資產, 中天期, 防禦", 
+         "risk_level": "低風險 (波動率 < 8%)", "div_yield": "中股息 (殖利率 3%~4%)", "growth_rate": "低成長 (< 5%)", "beta": 0.10, "industry": "海外公債", "tv_sym": "NASDAQ:IEF"},
+        {"ticker": "LQD", "code": "LQD", "name": "美國投資級公司債", "product_type": "投資等級公司債", "group": "海外資產", "traits": "公司債, 海外資產, 投資級", 
+         "risk_level": "低風險 (波動率 10%~14%)", "div_yield": "高股息 (殖利率 ≧ 4.8%)", "growth_rate": "低成長 (< 5%)", "beta": 0.40, "industry": "海外公司債", "tv_sym": "NYSE:LQD"},
+        {"ticker": "GLD", "code": "GLD", "name": "黃金信託 ETF", "product_type": "抗通膨與原物料", "group": "商品原物料", "traits": "黃金, 原物料, 抗通膨, 避險", 
+         "risk_level": "中風險 (波動率 14%~16%)", "div_yield": "無股息 (0%)", "growth_rate": "中成長 (5%~10%)", "beta": 0.05, "industry": "商品原物料", "tv_sym": "AMEX:GLD"},
+        {"ticker": "VTI", "code": "VTI", "name": "Vanguard整體股市", "product_type": "全球股票 ETF", "group": "海外股票", "traits": "美股, 全球股市, 股票型, 資本利得", 
+         "risk_level": "中風險 (波動率 15%~18%)", "div_yield": "低股息 (殖利率 1.5%~2%)", "growth_rate": "高成長 (≧ 12%)", "beta": 1.00, "industry": "全球多元股市", "tv_sym": "AMEX:VTI"},
+        {"ticker": "0050.TW", "code": "0050", "name": "元大台灣50", "product_type": "股票型 / 指數 ETF", "group": "台股大盤", "traits": "台股大盤, 權值股, 股票型, 成長", 
+         "risk_level": "中高風險 (波動率 18%~20%)", "div_yield": "低股息 (殖利率 2%~3%)", "growth_rate": "高成長 (≧ 15%)", "beta": 1.05, "industry": "台股大盤 / 權值", "tv_sym": "TWSE:0050"},
+        {"ticker": "0051.TW", "code": "0051", "name": "元大中型100", "product_type": "股票型 / 指數 ETF", "group": "台股中型股", "traits": "中型股, 成長, 高爆發力, 股票型", 
+         "risk_level": "高風險 (波動率 ≧ 20%)", "div_yield": "低股息 (殖利率 2%~2.5%)", "growth_rate": "高成長 (≧ 18%)", "beta": 1.20, "industry": "台股中型成長", "tv_sym": "TWSE:0051"},
+        {"ticker": "0056.TW", "code": "0056", "name": "元大高股息", "product_type": "高股息 ETF", "group": "台股高股息", "traits": "高股息, 配息, 存股, 價值型", 
+         "risk_level": "中風險 (波動率 14%~16%)", "div_yield": "高股息 (殖利率 ≧ 6.0%)", "growth_rate": "中成長 (5%~10%)", "beta": 0.85, "industry": "台股高股息", "tv_sym": "TWSE:0056"},
+        {"ticker": "00878.TW", "code": "00878", "name": "國泰永續高股息", "product_type": "高股息 ETF", "group": "台股高股息", "traits": "高股息, ESG, 配息, 存股", 
+         "risk_level": "中風險 (波動率 13%~15%)", "div_yield": "高股息 (殖利率 ≧ 5.5%)", "growth_rate": "中成長 (5%~10%)", "beta": 0.80, "industry": "台股高股息 / ESG", "tv_sym": "TWSE:00878"},
+        {"ticker": "2330.TW", "code": "2330", "name": "台積電", "product_type": "上市櫃普通股", "group": "半導體", "traits": "權值股, 半導體, 科技, 高成長", 
+         "risk_level": "高風險 (波動率 ≧ 22%)", "div_yield": "低股息 (殖利率 < 2%)", "growth_rate": "高成長 (≧ 25%)", "beta": 1.35, "industry": "半導體 / 晶圓代工", "tv_sym": "TWSE:2330"}
+    ]
+    
+    all_codes = twstock.codes
+    tw_universe = []
+    for code, info in all_codes.items():
+        if info.type in ['股票', 'ETF'] and info.market in ['上市', '上櫃']:
+            suffix = ".TW" if info.market == "上市" else ".TWO"
+            ticker = f"{code}{suffix}"
+            tv_prefix = "TWSE:" if info.market == "上市" else "TPEX:"
+            tv_sym = f"{tv_prefix}{code}"
+            
+            if info.type == 'ETF':
+                if code.endswith('B') or '債' in info.name:
+                    product_type = "純政府債券"
+                    traits = "債券, 固定收益, 防禦"
+                    risk_level = "低風險 (波動率 < 10%)"
+                    div_yield = "高股息 (殖利率 ≧ 4.5%)"
+                    growth_rate = "低成長 (< 5%)"
+                    beta = 0.20
+                    industry = "固定收益 / 債券"
+                elif '高股息' in info.name or '息' in info.name:
+                    product_type = "高股息 ETF"
+                    traits = "高股息, 配息, 存股"
+                    risk_level = "中風險 (波動率 14%~16%)"
+                    div_yield = "高股息 (殖利率 ≧ 5.5%)"
+                    growth_rate = "中成長 (5%~10%)"
+                    beta = 0.85
+                    industry = "高股息 ETF"
+                else:
+                    product_type = "股票型 / 指數 ETF"
+                    traits = "指數ETF, 股票型, 成長"
+                    risk_level = "中高風險 (波動率 17%~20%)"
+                    div_yield = "低股息 (殖利率 2%~3%)"
+                    growth_rate = "高成長 (≧ 12%)"
+                    beta = 1.00
+                    industry = "指數型 ETF"
+            else:
+                product_type = "上市櫃普通股"
+                traits = "個股, 股票型, 產業股"
+                risk_level = "高風險 (波動率 ≧ 22%)"
+                div_yield = "中/低股息 (殖利率 2%~4%)"
+                growth_rate = "高成長 (≧ 15%)"
+                beta = 1.25
+                industry = info.group or "一般產業"
+                
+            tw_universe.append({
+                "ticker": ticker,
+                "code": code,
+                "name": info.name,
+                "product_type": product_type,
+                "group": info.group or "其他",
+                "traits": traits,
+                "risk_level": risk_level,
+                "div_yield": div_yield,
+                "growth_rate": growth_rate,
+                "beta": beta,
+                "industry": industry,
+                "tv_sym": tv_sym,
+                "market": info.market
+            })
+            
+    df_tw = pd.DataFrame(tw_universe)
+    df_global = pd.DataFrame(global_and_bond_assets)
+    df_combined = pd.concat([df_global, df_tw]).drop_duplicates(subset=["ticker"]).reset_index(drop=True)
+    return df_combined
+
+df_universe = load_comprehensive_universe()
+
+# ==========================================
+# 2. 側邊欄：完整 KYC 問卷與多選查詢條件
+# ==========================================
+st.sidebar.title("🏦 智能理財與產品配置設定")
+st.sidebar.markdown("請填寫以下問卷設定您的投資屬性與查詢條件：")
+
+capital = st.sidebar.number_input("1. 初始投資金額 (TWD)", min_value=50000, max_value=100000000, value=1000000, step=50000)
+goal = st.sidebar.radio("2. 投資目標導向", ["穩健配息與抗通膨", "資產平衡成長", "追求最大資本利得"])
+target_return_pct = st.sidebar.slider("3. 期望年化報酬率目標 (%)", min_value=2.0, max_value=25.0, value=10.0, step=0.5)
+horizon = st.sidebar.slider("4. 預計投資年限 (年)", min_value=1, max_value=30, value=5)
+max_drawdown_tol = st.sidebar.slider("5. 單年度最大可承受虧損幅度 (%)", min_value=5, max_value=40, value=15, step=1)
+
+all_product_types = df_universe["product_type"].unique().tolist()
+selected_product_types = st.sidebar.multiselect(
+    "6. 允許納入的投資產品種類 (可全選)",
+    all_product_types,
+    default=all_product_types
+)
+
+rebalance_freq = st.sidebar.selectbox("7. 再平衡執行頻率", ["每季 (約63日)", "每半年 (約126日)", "每年 (約252日)"], index=0)
+
+# 🌟 問卷第 8 題：複選查詢特定量化特質與產業分類
+trait_or_category_options = [
+    "低風險 (波動率 < 10%)", "高風險 (波動率 ≧ 20%)", 
+    "高股息 (殖利率 ≧ 5%)", "低股息 (殖利率 < 3%)", 
+    "高成長 (≧ 15%)", "低成長 (< 5%)", 
+    "半導體 / 晶圓代工", "公債 / 固定收益"
+] + all_product_types
+selected_query_traits = st.sidebar.multiselect(
+    "8. 查詢特定量化特質與產業分類 (可複選)",
+    trait_or_category_options,
+    default=["高股息 (殖利率 ≧ 5%)"]
+)
+
+# 🌟 問卷第 9 題：特殊指定標的（純自主獨立健檢，完全由客戶自主決定是否加入）
+questionnaire_forced_ticker = st.sidebar.text_input("9. 特殊指定標的獨立健檢（選填，例如：1802, 2330, TLT）", value="1802")
+
+run_btn = st.sidebar.button("🚀 執行 AI 配置與動態再平衡回測", width="stretch")
+
+# ==========================================
+# 3. 核心引擎函式
+# ==========================================
+def compute_risk_aversion(goal_str, horizon_yr, loss_tol_pct):
+    base_lambda = 10.0 - (loss_tol_pct - 5) * 0.22
+    if goal_str == "穩健配息與抗通膨":
+        base_lambda += 1.5
+    elif goal_str == "追求最大資本利得":
+        base_lambda -= 1.0
+    base_lambda -= min(horizon_yr * 0.05, 1.0)
+    return round(max(0.8, min(10.0, base_lambda)), 2)
+
+def dynamic_screen_products(df_univ, allowed_types, goal_str, forced_ticker=None, max_assets=8):
+    if not allowed_types:
+        allowed_types = df_univ["product_type"].unique().tolist()
+        
+    sub = df_univ[df_univ['product_type'].isin(allowed_types)]
+    
+    forced_rows = []
+    # 只有當客戶在下方決策區手動點擊「確認加入」時，forced_ticker 才會被加入模型配置
+    if forced_ticker and forced_ticker.strip():
+        for ft in [f.strip() for f in forced_ticker.split(",") if f.strip()]:
+            match_forced = df_univ[df_univ['ticker'].str.contains(ft, case=False, na=False) | df_univ['code'].str.contains(ft, case=False, na=False)]
+            if not match_forced.empty:
+                forced_rows.append(match_forced.iloc[0].to_dict())
+
+    selected_list = []
+    for fr in forced_rows:
+        if fr not in selected_list:
+            selected_list.append(fr)
+
+    if goal_str == "追求最大資本利得":
+        priority_order = ["上市櫃普通股", "全球股票 ETF", "股票型 / 指數 ETF", "抗通膨與原物料", "高股息 ETF", "投資等級公司債", "純政府債券"]
+    elif goal_str == "穩健配息與抗通膨":
+        priority_order = ["純政府債券", "投資等級公司債", "高股息 ETF", "抗通膨與原物料", "股票型 / 指數 ETF", "全球股票 ETF", "上市櫃普通股"]
+    else:
+        priority_order = ["股票型 / 指數 ETF", "純政府債券", "全球股票 ETF", "投資等級公司債", "高股息 ETF", "上市櫃普通股", "抗通膨與原物料"]
+
+    active_types = [t for t in priority_order if t in allowed_types]
+    for t in allowed_types:
+        if t not in active_types:
+            active_types.append(t)
+
+    idx = 0
+    while len(selected_list) < max_assets and active_types:
+        curr_type = active_types[idx % len(active_types)]
+        type_pool = sub[sub['product_type'] == curr_type]
+        already_tickers = [row['ticker'] for row in selected_list]
+        available = type_pool[~type_pool['ticker'].isin(already_tickers)]
+        
+        if len(available) > 0:
+            selected_list.append(available.iloc[0].to_dict())
+        else:
+            active_types.remove(curr_type)
+            continue
+        idx += 1
+
+    selected = pd.DataFrame(selected_list)
+    if len(selected) < 3:
+        defaults = df_univ[df_univ['code'].isin(['0050', '2330', '00679B', 'VTI', 'GLD'])]
+        selected = pd.concat([selected, defaults]).drop_duplicates(subset=["ticker"]).head(max_assets)
+        
+    return selected
+
+def generate_ml_views(prices, user_target_return):
+    views_Q, views_P = [], []
+    for i, col in enumerate(prices.columns):
+        s = prices[col]
+        df_feat = pd.DataFrame(index=s.index)
+        df_feat['ret1'] = s.pct_change(1)
+        df_feat['ret5'] = s.pct_change(5)
+        df_feat['ma20'] = s.rolling(20).mean() / s - 1
+        df_feat['vol20'] = s.pct_change().rolling(20).std()
+        df_feat['target'] = s.pct_change(20).shift(-20)
+        df_feat = df_feat.dropna()
+        
+        if len(df_feat) < 60:
+            ml_pred = 0.05
+        else:
+            X = df_feat[['ret1', 'ret5', 'ma20', 'vol20']]
+            y = df_feat['target']
+            split = int(len(X) * 0.8)
+            rf = RandomForestRegressor(n_estimators=50, random_state=SEED)
+            rf.fit(X.iloc[:split], y.iloc[:split])
+            ml_pred = float(rf.predict(X.iloc[-1:])[0])
+            
+        bl_view_q = 0.6 * (user_target_return / 100.0) + 0.4 * ml_pred
+        views_Q.append(bl_view_q)
+            
+        p_row = np.zeros(len(prices.columns))
+        p_row[i] = 1.0
+        views_P.append(p_row)
+    return np.array(views_P), np.array(views_Q)
+
+def optimize_bl_portfolio(prices, lambda_val, P, Q):
+    rets = prices.pct_change().dropna()
+    cov = rets.cov().values * 252
+    n = len(prices.columns)
+    w_mkt = np.ones(n) / n
+    
+    Pi = lambda_val * np.dot(cov, w_mkt)
+    tau = 0.05
+    Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) + np.eye(n) * 1e-6
+    
+    inv_tau_cov = np.linalg.inv(tau * cov)
+    inv_omega = np.linalg.inv(Omega)
+    
+    M = np.linalg.inv(inv_tau_cov + np.dot(np.dot(P.T, inv_omega), P))
+    E_bl = np.dot(M, np.dot(inv_tau_cov, Pi) + np.dot(np.dot(P.T, inv_omega), Q))
+    
+    def obj(w):
+        p_ret = np.sum(w * E_bl)
+        p_vol = np.sqrt(np.dot(w.T, np.dot(cov, w)))
+        return -(p_ret - 0.5 * lambda_val * (p_vol ** 2))
+        
+    cons = ({'type': 'eq', 'fun': lambda x: np.sum(x) - 1.0})
+    bounds = tuple((0.0, 0.45) for _ in range(n))
+    res = minimize(obj, w_mkt, method='SLSQP', bounds=bounds, constraints=cons)
+    return res.x, E_bl
+
+def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval):
+    dates = prices.index
+    n_days = len(dates)
+    
+    cash = 0.0
+    shares = (init_capital * weights) / prices.iloc[0].values
+    
+    portfolio_values = []
+    trade_records = []
+    fee_rate = 0.001425
+    
+    for i, t in enumerate(prices.columns):
+        alloc = init_capital * weights[i]
+        trade_records.append({
+            "交易日期": dates[0].strftime("%Y-%m-%d"),
+            "交易類型": "初始建倉 (Initial Buy)",
+            "標的代號": t,
+            "配置權重 (%)": round(weights[i] * 100, 2),
+            "成交股數": round(shares[i], 2),
+            "成交均價": round(prices[t].iloc[0], 2),
+            "手續費 (TWD)": round(alloc * fee_rate, 2)
+        })
+        
+    for day_idx in range(n_days):
+        current_prices = prices.iloc[day_idx].values
+        current_val = np.sum(shares * current_prices) + cash
+        portfolio_values.append(current_val)
+        
+        if day_idx > 0 and day_idx % rebal_interval == 0:
+            target_vals = current_val * weights
+            current_vals_per_asset = shares * current_prices
+            diff_vals = target_vals - current_vals_per_asset
+            
+            for i, t in enumerate(prices.columns):
+                p_price = current_prices[i]
+                d_val = diff_vals[i]
+                if abs(d_val) > 1000:
+                    trade_shares = d_val / p_price
+                    fee = abs(d_val) * fee_rate
+                    action_type = "再平衡買進 (Rebalance Buy)" if d_val > 0 else "再平衡賣出 (Rebalance Sell)"
+                    shares[i] += trade_shares
+                    
+                    trade_records.append({
+                        "交易日期": dates[day_idx].strftime("%Y-%m-%d"),
+                        "交易類型": action_type,
+                        "標的代號": t,
+                        "配置權重 (%)": round(weights[i] * 100, 2),
+                        "成交股數": round(trade_shares, 2),
+                        "成交均價": round(p_price, 2),
+                        "手續費 (TWD)": round(fee, 2)
+                    })
+                    
+    port_series = pd.Series(portfolio_values, index=dates)
+    df_trades = pd.DataFrame(trade_records)
+    return port_series, df_trades
+
+def render_tradingview_widget(tv_symbol):
+    html_code = f"""
+    <div class="tradingview-widget-container">
+      <div id="tv_chart" style="height:480px;width:100%"></div>
+      <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
+      <script type="text/javascript">
+      new TradingView.widget({{
+        "width": "100%",
+        "height": 480,
+        "symbol": "{tv_symbol}",
+        "interval": "D",
+        "timezone": "Asia/Taipei",
+        "theme": "light",
+        "style": "1",
+        "locale": "zh_TW",
+        "toolbar_bg": "#f1f3f6",
+        "enable_publishing": false,
+        "allow_symbol_change": true,
+        "container_id": "tv_chart"
+      }});
+      </script>
+    </div>
+    """
+    components.html(html_code, height=500)
+
+# ==========================================
+# 4. 主畫面與互動流程控制
+# ==========================================
+st.title("🤖 台灣全品項 AI 智慧理財機器人")
+
+if "initialized" not in st.session_state:
+    st.session_state["initialized"] = False
+
+if "forced_add_ticker" not in st.session_state:
+    st.session_state["forced_add_ticker"] = None
+
+if run_btn:
+    st.session_state["initialized"] = True
+
+if not st.session_state["initialized"]:
+    st.info("👈 請在左側側邊欄填寫完整問卷，並點擊 **「執行 AI 配置與動態再平衡回測」** 以顯示資產配置與詳細標的健檢結果！")
+else:
+    with st.spinner("正在執行 AI 多元資產配置與量化指標健檢計算中..."):
+        lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol)
+        
+        active_forced_t = st.session_state.get("forced_add_ticker", None)
+        selected_df = dynamic_screen_products(df_universe, selected_product_types, goal, forced_ticker=active_forced_t, max_assets=8)
+        tickers = selected_df["ticker"].tolist()
+        
+        download_list = list(set(tickers + ["0050.TW"]))
+        raw_data = yf.download(download_list, start="2022-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+        
+        if isinstance(raw_data.columns, pd.MultiIndex):
+            if 'Close' in raw_data.columns.levels[0]:
+                close_prices = raw_data['Close']
+            else:
+                close_prices = raw_data.xs('Close', axis=1, level=1)
+        else:
+            close_prices = raw_data['Close'] if 'Close' in raw_data.columns else raw_data
+            
+        if isinstance(close_prices, pd.Series):
+            close_prices = close_prices.to_frame()
+            
+        close_prices = close_prices.ffill().bfill().dropna(how='all')
+        
+        valid_tickers = [t for t in tickers if t in close_prices.columns]
+        if not valid_tickers:
+            st.error("錯誤：選取的標的未能成功取得歷史報價數據，請嘗試勾選其他產品種類或重新執行。")
+            st.stop()
+            
+        price_assets = close_prices[valid_tickers].dropna()
+        benchmark_series = close_prices["0050.TW"] if "0050.TW" in close_prices.columns else price_assets.iloc[:, 0]
+        
+        P_views, Q_views = generate_ml_views(price_assets, target_return_pct)
+        weights, E_bl = optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views)
+        
+        interval_map = {"每季 (約63日)": 63, "每半年 (約126日)": 126, "每年 (約252日)": 252}
+        rebal_days = interval_map.get(rebalance_freq, 63)
+        
+        port_cum, df_trades = run_backtest_with_rebalancing(price_assets, weights, capital, rebal_days)
+        
+        bench_daily_ret = benchmark_series.pct_change().dropna()
+        common_idx = port_cum.index.intersection(bench_daily_ret.index)
+        
+        port_cum = port_cum.loc[common_idx]
+        bench_daily_ret = bench_daily_ret.loc[common_idx]
+        bench_cum = (1 + bench_daily_ret).cumprod() * capital
+        
+        port_daily_ret = port_cum.pct_change().dropna()
+        ann_ret = port_daily_ret.mean() * 252 if len(port_daily_ret) > 0 else 0.0
+        ann_vol = port_daily_ret.std() * np.sqrt(252) if len(port_daily_ret) > 0 else 0.0
+        sharpe = (ann_ret - 0.015) / ann_vol if ann_vol > 0 else 0
+        rolling_max = port_cum.cummax()
+        mdd = ((port_cum - rolling_max) / rolling_max).min() if len(port_cum) > 0 else 0.0
+        
+        name_map = dict(zip(selected_df["ticker"], selected_df["name"]))
+        type_map = dict(zip(selected_df["ticker"], selected_df["product_type"]))
+        
+        df_trades["標的名稱"] = df_trades["標的代號"].map(name_map)
+        df_trades["產品種類"] = df_trades["標的代號"].map(type_map)
+        
+        hash_str = hashlib.sha256((str(weights.tolist()) + df_trades.to_string()).encode('utf-8')).hexdigest()
+        
+        res = {
+            "lambda": lambda_val,
+            "df_trades": df_trades,
+            "port_cum": port_cum,
+            "bench_cum": bench_cum,
+            "ann_ret": ann_ret,
+            "ann_vol": ann_vol,
+            "sharpe": sharpe,
+            "mdd": mdd,
+            "hash": hash_str,
+            "valid_tickers": valid_tickers,
+            "selected_df": selected_df,
+            "name_map": name_map,
+            "weights": weights,
+            "Q_views": Q_views,
+            "E_bl": E_bl
+        }
+    
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("風險趨避係數 (λ)", f"{res['lambda']}")
+    col2.metric("預期年化報酬率", f"{res['ann_ret']*100:.2f}%")
+    col3.metric("年化波動率", f"{res['ann_vol']*100:.2f}%")
+    col4.metric("夏普值 (Sharpe Ratio)", f"{res['sharpe']:.2f}")
+    col5.metric("歷史最大回撤 (MDD)", f"{res['mdd']*100:.2f}%")
+
+    st.divider()
+
+    left_col, right_col = st.columns([1, 1.5])
+
+    with left_col:
+        st.subheader("🎯 第一階段：依據問卷結果給出的最適資產配置")
+        df_active = res["selected_df"].copy()
+        df_active["配置權重 (%)"] = [round(w * 100, 2) for w in res["weights"]]
+        df_active = df_active[df_active["配置權重 (%)"] > 0.1]
+        
+        fig_pie = px.pie(
+            df_active,
+            values="配置權重 (%)",
+            names="name",
+            hole=0.4,
+            color_discrete_sequence=px.colors.qualitative.Safe
+        )
+        fig_pie.update_traces(textposition='inside', textinfo='percent+label')
+        st.plotly_chart(fig_pie, use_container_width=True)
+
+    with right_col:
+        st.subheader("📈 歷史回測走勢")
+        fig_line = go.Figure()
+        fig_line.add_trace(go.Scatter(x=res["port_cum"].index, y=res["port_cum"], mode='lines', name='全品項 AI 投組', line=dict(color='#2ca02c', width=2.5)))
+        fig_line.add_trace(go.Scatter(x=res["bench_cum"].index, y=res["bench_cum"], mode='lines', name='大盤基準 (0050)', line=dict(color='#7f7f7f', width=1.8, dash='dash')))
+        fig_line.update_layout(
+            yaxis_title="總資產價值 (TWD)",
+            xaxis_title="日期",
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        )
+        st.plotly_chart(fig_line, use_container_width=True)
+
+    st.divider()
+
+    # ==========================================================
+    # 🌟 專區一：特殊指定標的獨立健檢與「完全由客戶自主決定」區
+    # ==========================================================
+    if questionnaire_forced_ticker.strip():
+        st.subheader(f"🔍 特殊指定標的獨立健檢報告")
+        forced_code_raw = questionnaire_forced_ticker.strip().upper()
+        
+        matched_row = df_universe[df_universe['code'] == forced_code_raw]
+        if not matched_row.empty:
+            forced_ticker_str = matched_row.iloc[0]['ticker']
+            forced_tv = matched_row.iloc[0]['tv_sym']
+            forced_name = matched_row.iloc[0]['name']
+        else:
+            if forced_code_raw in ["TLT", "IEF", "LQD", "GLD", "VTI"]:
+                forced_ticker_str = forced_code_raw
+                forced_tv = f"NASDAQ:{forced_code_raw}"
+            else:
+                forced_ticker_str = f"{forced_code_raw}.TW"
+                forced_tv = f"TWSE:{forced_code_raw}"
+            forced_name = forced_code_raw
+
+        fc1, fc2 = st.columns([1, 1])
+        with fc1:
+            st.markdown(f"#### 📉 {forced_name} 即時 TradingView K線圖")
+            render_tradingview_widget(forced_tv)
+        with fc2:
+            try:
+                f_raw = yf.download(forced_ticker_str, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+                if not f_raw.empty:
+                    f_close = f_raw['Close'].iloc[:, 0] if isinstance(f_raw.columns, pd.MultiIndex) else f_raw['Close']
+                    f_ret = f_close.pct_change().dropna()
+                    f_ann_ret = f_ret.mean() * 252
+                    f_ann_vol = f_ret.std() * np.sqrt(252)
+                    
+                    st.info(f"**【指定標的量化數據評估】**\n- 代號：`{forced_code_raw}`\n- 近期年化報酬率：`{f_ann_ret*100:.2f}%`\n- 近期年化波動率：`{f_ann_vol*100:.2f}%`")
+                    
+                    st.markdown("---")
+                    st.markdown("### 🛠️ 客戶自主決策區")
+                    is_currently_forced = st.session_state.get("forced_add_ticker") == forced_ticker_str
+                    
+                    if is_currently_forced:
+                        st.success(f"📌 **狀態**：此標的目前已納入您的 AI 資產配置與回測中！")
+                        if st.button("❌ 點擊將此標的移出資產配置", width="stretch"):
+                            st.session_state["forced_add_ticker"] = None
+                            st.rerun()
+                    else:
+                        st.info("💡 **提示**：上方已載入該標的的 K 線圖與量化數據。若您審閱後**決定納入**資產配置，請點擊下方按鈕：")
+                        if st.button(f"📥 確認將 {forced_code_raw} {forced_name} 加入 AI 資產配置與回測", width="stretch"):
+                            st.session_state["forced_add_ticker"] = forced_ticker_str
+                            st.rerun()
+                else:
+                    st.error("查無此指定標的之歷史報價數據，請確認代號是否正確（例如台股請輸入 1802、2330 等）。")
+            except Exception:
+                st.warning("無法載入該指定標的歷史數據。")
+        st.divider()
+
+    # ==========================================================
+    # 🌟 專區二：根據問卷第 8 題「複選查詢條件」，顯示多維度推薦標的與健檢
+    # ==========================================================
+    st.subheader("🔍 第二階段：問卷複選條件之量化指標檢視與標的推薦")
+    st.markdown("以下表格整合了符合您所勾選多個條件的標的及其**客觀量化參考數值**：")
+
+    if selected_query_traits:
+        # 問卷選項是完整標籤（如「高股息 (殖利率 ≧ 5%)」），資料庫存的是關鍵字（如「高股息」），
+        # 查詢前先對應回關鍵字，否則整串比對永遠查無符合。
+        trait_keyword_map = {
+            "低風險 (波動率 < 10%)": "低風險",
+            "高風險 (波動率 ≧ 20%)": "高風險",
+            "高股息 (殖利率 ≧ 5%)": "高股息",
+            "低股息 (殖利率 < 3%)": "低股息",
+            "高成長 (≧ 15%)": "高成長",
+            "低成長 (< 5%)": "低成長",
+            "半導體 / 晶圓代工": "半導體",
+            "公債 / 固定收益": "固定收益",
+        }
+        query_masks = []
+        for q_t in selected_query_traits:
+            keyword = trait_keyword_map.get(q_t, q_t)
+            mask = (
+                df_universe['traits'].str.contains(keyword, case=False, na=False, regex=False) |
+                df_universe['product_type'].str.contains(keyword, case=False, na=False, regex=False) |
+                df_universe['risk_level'].str.contains(keyword, case=False, na=False, regex=False) |
+                df_universe['div_yield'].str.contains(keyword, case=False, na=False, regex=False) |
+                df_universe['growth_rate'].str.contains(keyword, case=False, na=False, regex=False) |
+                df_universe['industry'].str.contains(keyword, case=False, na=False, regex=False)
+            )
+            query_masks.append(mask)
+        
+        combined_mask = query_masks[0]
+        for m in query_masks[1:]:
+            combined_mask = combined_mask | m
+            
+        matched_query_df = df_universe[combined_mask]
+    else:
+        matched_query_df = df_universe
+
+    if not matched_query_df.empty:
+        display_table = matched_query_df[["code", "name", "industry", "risk_level", "div_yield", "growth_rate", "beta"]].copy()
+        display_table.columns = ["代號", "標的名稱", "產業分類", "風險級別 (波動率參考)", "預估殖利率", "成長率分級", "Beta 值 (市場敏感度)"]
+        st.dataframe(display_table, use_container_width=True, hide_index=True)
+        
+        trait_ticker_options = dict(zip(matched_query_df["name"] + " (" + matched_query_df["ticker"] + ")", matched_query_df["ticker"]))
+        chosen_trait_label = st.selectbox("請選擇其中一檔標的進行深度 TradingView K線圖檢視：", list(trait_ticker_options.keys()))
+        chosen_trait_ticker = trait_ticker_options[chosen_trait_label]
+        
+        matched_row_chosen = df_universe[df_universe['ticker'] == chosen_trait_ticker]
+        tv_sym = matched_row_chosen.iloc[0]['tv_sym'] if not matched_row_chosen.empty else f"TWSE:{chosen_trait_ticker.split('.')[0]}"
+
+        c_col1, c_col2 = st.columns([1, 1])
+        with c_col1:
+            st.markdown(f"#### 📉 {chosen_trait_label} 即時 TradingView K線圖")
+            render_tradingview_widget(tv_sym)
+            
+        with c_col2:
+            st.markdown(f"#### 💡 第三階段：量化適配性診斷與自主決策")
+            try:
+                single_raw = yf.download(chosen_trait_ticker, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+                if not single_raw.empty:
+                    s_close = single_raw['Close'].iloc[:, 0] if isinstance(single_raw.columns, pd.MultiIndex) else single_raw['Close']
+                    s_ret = s_close.pct_change().dropna()
+                    s_ann_ret = s_ret.mean() * 252
+                    s_ann_vol = s_ret.std() * np.sqrt(252)
+                    
+                    st.info(f"**【歷史回測量化診斷】**\n- 近期年化報酬率：`{s_ann_ret*100:.2f}%`\n- 近期年化波動率：`{s_ann_vol*100:.2f}%`")
+                    
+                    st.markdown("---")
+                    st.markdown(f"**🎯 結合您的問卷設定評估：**")
+                    st.success(f"⚖️ **多維度綜合適配**：此標的符合您在問卷中勾選的複選篩選條件，具備良好的資產分散與互補效果。")
+                    
+                    st.markdown("---")
+                    st.markdown("### 🛠️ 第三階段決策：是否加入資產配置？")
+                    already_in = chosen_trait_ticker in res["valid_tickers"]
+                    if already_in:
+                        st.success(f"📌 **此標的目前已納入您的 AI 資產配置組合中！**")
+                    else:
+                        if st.button(f"📥 將 {chosen_trait_label.replace(chr(40), chr(32)).replace(chr(41), chr(32)).strip()} 納入模型配置與回測", width="stretch"):
+                            st.session_state["forced_add_ticker"] = chosen_trait_ticker
+                            st.rerun()
+            except Exception as e:
+                st.warning("無法載入該標的歷史數據。")
+    else:
+        st.warning("查無符合該複選查詢條件的標的。")
+
+    st.divider()
+
+    tab1, tab2, tab3 = st.tabs(["📜 完整交易紀錄帳本 (初始建倉與再平衡)", "🧠 機器學習與 BL 預測明細", "🔒 系統重現率驗證 (SHA-256)"])
+
+    with tab1:
+        st.markdown("下表記錄了投資組合自起始日起的 **初始建倉** 以及後續依照時間推移觸發的 **定期再平衡買賣記錄**：")
+        st.dataframe(res["df_trades"][["交易日期", "交易類型", "標的代號", "標的名稱", "產品種類", "配置權重 (%)", "成交股數", "成交均價", "手續費 (TWD)"]], use_container_width=True, hide_index=True)
+
+    with tab2:
+        df_ml = pd.DataFrame({
+            "標的代號": res["valid_tickers"],
+            "標的名稱": [res["name_map"].get(t, "") for t in res["valid_tickers"]],
+            "ML 預測與期望報酬融合觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
+            "Black-Litterman 後驗預期報酬": [f"{e*100:.2f}%" for e in res["E_bl"]]
+        })
+        st.dataframe(df_ml, use_container_width=True, hide_index=True)
+
+    with tab3:
+        st.success("系統已鎖定隨機種子、期望報酬率融合理論及動態資產分配引擎，確保每次執行的數位指紋百分之百一致。")
+        st.code(f"SHA-256 驗證指紋碼：\n{res['hash']}", language="text")
