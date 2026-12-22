@@ -304,12 +304,10 @@ def optimize_bl_portfolio(prices, lambda_val, P, Q):
     w_mkt = np.ones(n) / n
     
     Pi = lambda_val * np.dot(cov, w_mkt)
-    # ML 年化觀點只取相對強弱：以市場均衡報酬為錨，訊號偏離平均的部分打 25 折，
-    # 避免把 20 日短期走勢直接外推成全年報酬，導致債券觀點也衝到 15% 以上。
-    Q = Pi + 0.25 * (Q - np.mean(Q))
-    Q = np.clip(Q, -0.10, 0.35)
     tau = 0.05
-    Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) + np.eye(n) * 1e-6
+    # 觀點不確定性 Omega 放大為標準設定的 10 倍：對 ML 預測信心低，
+    # BL 後驗以市場均衡為主、ML 觀點只做小幅傾斜，這是 BL 本身的信心參數
+    Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) * 10.0 + np.eye(n) * 1e-6
     
     inv_tau_cov = np.linalg.inv(tau * cov)
     inv_omega = np.linalg.inv(Omega)
@@ -701,7 +699,7 @@ else:
         df_ml = pd.DataFrame({
             "標的代號": res["valid_tickers"],
             "標的名稱": [res["name_map"].get(t, "") for t in res["valid_tickers"]],
-            "ML 相對觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
+            "ML 預測年化觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
             "Black-Litterman 後驗預期報酬": [f"{e*100:.2f}%" for e in res["E_bl"]]
         })
         st.dataframe(df_ml, use_container_width=True, hide_index=True)
