@@ -200,13 +200,15 @@ run_btn = st.sidebar.button("🚀 執行 AI 配置與動態再平衡回測", wid
 # ==========================================
 # 3. 核心引擎函式
 # ==========================================
-def compute_risk_aversion(goal_str, horizon_yr, loss_tol_pct):
+def compute_risk_aversion(goal_str, horizon_yr, loss_tol_pct, target_return_pct=10.0):
     base_lambda = 10.0 - (loss_tol_pct - 5) * 0.22
     if goal_str == "穩健配息與抗通膨":
         base_lambda += 1.5
     elif goal_str == "追求最大資本利得":
         base_lambda -= 1.0
     base_lambda -= min(horizon_yr * 0.05, 1.0)
+    # 期望報酬是投資人偏好，不改變標的預期報酬；目標越高，風險趨避越低，配置越積極
+    base_lambda -= (target_return_pct - 10.0) * 0.15
     return round(max(0.8, min(10.0, base_lambda)), 2)
 
 def dynamic_screen_products(df_univ, allowed_types, goal_str, forced_ticker=None, max_assets=8):
@@ -261,7 +263,7 @@ def dynamic_screen_products(df_univ, allowed_types, goal_str, forced_ticker=None
         
     return selected
 
-def generate_ml_views(prices, user_target_return):
+def generate_ml_views(prices):
     views_Q, views_P = [], []
     for i, col in enumerate(prices.columns):
         s = prices[col]
@@ -283,7 +285,9 @@ def generate_ml_views(prices, user_target_return):
             rf.fit(X.iloc[:split], y.iloc[:split])
             ml_pred = float(rf.predict(X.iloc[-1:])[0])
             
-        bl_view_q = 0.6 * (user_target_return / 100.0) + 0.4 * ml_pred
+        # ML 預測的是未來 20 個交易日報酬，先年化再作為 BL 觀點 Q，期間與後驗報酬一致
+        bl_view_q = (1.0 + ml_pred) ** (252.0 / 20.0) - 1.0
+        bl_view_q = float(np.clip(bl_view_q, -0.30, 0.60))
         views_Q.append(bl_view_q)
             
         p_row = np.zeros(len(prices.columns))
@@ -416,7 +420,7 @@ if not st.session_state["initialized"]:
     st.info("👈 請在左側側邊欄填寫完整問卷，並點擊 **「執行 AI 配置與動態再平衡回測」** 以顯示資產配置與詳細標的健檢結果！")
 else:
     with st.spinner("正在執行 AI 多元資產配置與量化指標健檢計算中..."):
-        lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol)
+        lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol, target_return_pct)
         
         active_forced_t = st.session_state.get("forced_add_ticker", None)
         selected_df = dynamic_screen_products(df_universe, selected_product_types, goal, forced_ticker=active_forced_t, max_assets=8)
@@ -446,7 +450,7 @@ else:
         price_assets = close_prices[valid_tickers].dropna()
         benchmark_series = close_prices["0050.TW"] if "0050.TW" in close_prices.columns else price_assets.iloc[:, 0]
         
-        P_views, Q_views = generate_ml_views(price_assets, target_return_pct)
+        P_views, Q_views = generate_ml_views(price_assets)
         weights, E_bl = optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views)
         
         interval_map = {"每季 (約63日)": 63, "每半年 (約126日)": 126, "每年 (約252日)": 252}
@@ -691,11 +695,11 @@ else:
         df_ml = pd.DataFrame({
             "標的代號": res["valid_tickers"],
             "標的名稱": [res["name_map"].get(t, "") for t in res["valid_tickers"]],
-            "ML 預測與期望報酬融合觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
+            "ML 預測年化觀點 (Q)": [f"{q*100:.2f}%" for q in res["Q_views"]],
             "Black-Litterman 後驗預期報酬": [f"{e*100:.2f}%" for e in res["E_bl"]]
         })
         st.dataframe(df_ml, use_container_width=True, hide_index=True)
 
     with tab3:
-        st.success("系統已鎖定隨機種子、期望報酬率融合理論及動態資產分配引擎，確保每次執行的數位指紋百分之百一致。")
+        st.success("系統已鎖定隨機種子、Black-Litterman 觀點融合理論及動態資產分配引擎，確保每次執行的數位指紋百分之百一致。")
         st.code(f"SHA-256 驗證指紋碼：\n{res['hash']}", language="text")
