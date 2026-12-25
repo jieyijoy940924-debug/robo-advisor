@@ -162,7 +162,7 @@ df_universe = load_comprehensive_universe()
 # 2. 側邊欄：完整 KYC 問卷與多選查詢條件
 # ==========================================
 st.sidebar.title("🏦 智能理財與產品配置設定")
-view_mode = st.sidebar.radio("介面模式", ["👤 客戶介面", "🎓 老師介面（運作邏輯）"])
+view_mode = st.sidebar.radio("介面模式", ["👤 客戶介面", "🎓 運作邏輯"])
 teacher_mode = view_mode.startswith("🎓")
 st.sidebar.markdown("請填寫以下問卷設定您的投資屬性與查詢條件：")
 
@@ -400,7 +400,7 @@ def sell_tax_rate(ticker, product_type):
     if product_type in ("股票型 / 指數 ETF", "高股息 ETF", "全球股票 ETF"): return 0.001 if ticker.endswith((".TW",".TWO")) else 0.0
     return 0.0
 
-def walk_forward_backtest(prices, lambda_val, init_capital, rebal_interval, type_map, est_window=252):
+def walk_forward_backtest(prices, lambda_val, init_capital, rebal_interval, type_map, est_window=252, mode='ml'):
     """樣本外回測：每期只用當時以前資料估計 ML 觀點與 BL 權重，持有下一期。
     成本含手續費 0.1425%、賣出證交稅、滑價假設 0.05%。"""
     fee_rate, slippage = 0.001425, 0.0005
@@ -410,9 +410,12 @@ def walk_forward_backtest(prices, lambda_val, init_capital, rebal_interval, type
     for i in range(start, len(prices)):
         if (i - start) % rebal_interval == 0:
             hist = prices.iloc[:i]
-            preds = ml_predict_all(hist)
-            P, Q = generate_ml_views(hist, preds=preds)
-            weights, _, _ = optimize_bl_portfolio(hist, lambda_val, P, Q)
+            if mode == 'equal':
+                weights = np.ones(n) / n
+            else:
+                preds = ml_predict_all(hist)
+                P, Q = generate_ml_views(hist, preds=preds)
+                weights, _, _ = optimize_bl_portfolio(hist, lambda_val, P, Q, omega_mult=1e6 if mode == 'prior' else 10.0)
             px = prices.iloc[i].values
             total = float(np.sum(shares * px)) if shares.sum() > 0 else init_capital
             target_val = total * weights
@@ -498,30 +501,30 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
     df_trades = pd.DataFrame(trade_records)
     return port_series, df_trades
 
-def render_tradingview_widget(tv_symbol):
-    html_code = f"""
-    <div class="tradingview-widget-container">
-      <div id="tv_chart" style="height:480px;width:100%"></div>
-      <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
-      <script type="text/javascript">
-      new TradingView.widget({{
-        "width": "100%",
-        "height": 480,
-        "symbol": "{tv_symbol}",
-        "interval": "D",
-        "timezone": "Asia/Taipei",
-        "theme": "light",
-        "style": "1",
-        "locale": "zh_TW",
-        "toolbar_bg": "#f1f3f6",
-        "enable_publishing": false,
-        "allow_symbol_change": true,
-        "container_id": "tv_chart"
-      }});
-      </script>
-    </div>
-    """
-    components.html(html_code, height=500)
+def render_kline(ticker):
+    """自繪K線（紅漲綠跌、MA20/60、成交量），不依賴外部嵌入，任何標的都能顯示。"""
+    try:
+        k = yf.download(ticker, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+        if k is None or k.empty:
+            st.warning("查無此標的K線資料。"); return
+        if isinstance(k.columns, pd.MultiIndex):
+            k.columns = k.columns.get_level_values(0)
+        fig = go.Figure()
+        fig.add_trace(go.Candlestick(x=k.index, open=k['Open'], high=k['High'], low=k['Low'], close=k['Close'],
+            increasing_line_color='#e53935', increasing_fillcolor='#e53935',
+            decreasing_line_color='#43a047', decreasing_fillcolor='#43a047', name='K線'))
+        for w, c in [(20, '#fb8c00'), (60, '#1e88e5')]:
+            fig.add_trace(go.Scatter(x=k.index, y=k['Close'].rolling(w).mean(), mode='lines',
+                line=dict(color=c, width=1.2), name=f'MA{w}'))
+        if 'Volume' in k.columns:
+            fig.add_trace(go.Bar(x=k.index, y=k['Volume'], yaxis='y2', marker_color='rgba(150,150,150,0.35)', name='成交量'))
+        fig.update_layout(height=460, xaxis_rangeslider_visible=False,
+            yaxis=dict(title='價格'), yaxis2=dict(overlaying='y', side='right', showgrid=False, title='成交量'),
+            legend=dict(orientation='h'), margin=dict(l=10, r=10, t=10, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("紅K上漲、綠K下跌；橘線 MA20、藍線 MA60；灰色柱為成交量。")
+    except Exception:
+        st.warning("K線圖載入失敗，請稍後再試。")
 
 # ==========================================
 # 4. 主畫面與互動流程控制
@@ -662,6 +665,8 @@ else:
             "ml_eval": ml_evaluate(price_assets),
             "sensitivity": {f"Omega x{m}": optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views, omega_mult=m)[0] for m in (1.0, 10.0, 100.0)},
             "sens_names": selected_df["name"].tolist(),
+            "price_assets": price_assets, "capital": capital, "rebal_days": rebal_days,
+            "type_map": _type_map_tmp, "ml_preds": ml_preds, "lambda_val": lambda_val,
         }
     
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -737,15 +742,7 @@ else:
         fc1, fc2 = st.columns([1, 1])
         with fc1:
             st.markdown(f"#### 📉 {forced_name} K線圖（近兩年）")
-            try:
-                _k = yf.download(forced_ticker_str, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
-                if isinstance(_k.columns, pd.MultiIndex):
-                    _k.columns = _k.columns.get_level_values(0)
-                _fig = go.Figure(data=[go.Candlestick(x=_k.index, open=_k['Open'], high=_k['High'], low=_k['Low'], close=_k['Close'])])
-                _fig.update_layout(xaxis_rangeslider_visible=False, height=420, margin=dict(l=10,r=10,t=10,b=10))
-                st.plotly_chart(_fig, use_container_width=True)
-            except Exception:
-                st.warning("K線圖載入失敗，請稍後再試。")
+            render_kline(forced_ticker_str)
         with fc2:
             try:
                 f_raw = yf.download(forced_ticker_str, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
@@ -827,7 +824,7 @@ else:
         st.dataframe(display_table, use_container_width=True, hide_index=True)
         
         trait_ticker_options = dict(zip(matched_query_df["name"] + " (" + matched_query_df["ticker"] + ")", matched_query_df["ticker"]))
-        chosen_trait_label = st.selectbox("請選擇其中一檔標的進行深度 TradingView K線圖檢視：", list(trait_ticker_options.keys()))
+        chosen_trait_label = st.selectbox("請選擇其中一檔標的進行深度 K線圖檢視：", list(trait_ticker_options.keys()))
         chosen_trait_ticker = trait_ticker_options[chosen_trait_label]
         
         matched_row_chosen = df_universe[df_universe['ticker'] == chosen_trait_ticker]
@@ -835,8 +832,8 @@ else:
 
         c_col1, c_col2 = st.columns([1, 1])
         with c_col1:
-            st.markdown(f"#### 📉 {chosen_trait_label} 即時 TradingView K線圖")
-            render_tradingview_widget(tv_sym)
+            st.markdown(f"#### 📉 {chosen_trait_label} K線圖（近兩年）")
+            render_kline(chosen_trait_ticker)
             
         with c_col2:
             st.markdown(f"#### 💡 第三階段：量化適配性診斷與自主決策")
@@ -871,7 +868,7 @@ else:
     st.divider()
 
     if teacher_mode:
-        with st.expander("🎓 運作邏輯說明（老師介面）", expanded=True):
+        with st.expander("🎓 運作流程", expanded=True):
             st.markdown("""
 **流程**：問卷 → 風險趨避 λ（期望報酬只影響 λ，不進報酬預測）→ ML 選股 → Black-Litterman 分錢 → walk-forward 樣本外回測 → 交易帳本與 SHA-256 指紋。
 
@@ -883,6 +880,62 @@ else:
 
 **限制**：ML 只看價格動能、未看財報新聞；等權重均衡非市值權重；回測績效落後 0050，定位為低波動分散配置，非打敗大盤；種子固定但即時資料變動時指紋會變。
 """)
+
+    if teacher_mode:
+        _pa, _cap, _reb, _tm, _lam = res["price_assets"], res["capital"], res["rebal_days"], res["type_map"], res["lambda_val"]
+        def _metrics(series):
+            r = series.pct_change().dropna()
+            return [round(float((series.iloc[-1]/series.iloc[0])**(252/max(len(series),1))-1)*100,2),
+                    round(float(r.std()*np.sqrt(252))*100,2),
+                    round(float((r.mean()*252-0.015)/(r.std()*np.sqrt(252))) if r.std()>0 else 0,2),
+                    round(float(((series-series.cummax())/series.cummax()).min())*100,2),
+                    round(float(series.iloc[-1]))]
+        with st.expander("🧪 消融比較：ML 到底有沒有用"):
+            _rows = {}
+            for _label, _mode in [("等權重", "equal"), ("只用市場均衡", "prior"), ("均衡 + ML（現行）", "ml")]:
+                _s, _, _ = walk_forward_backtest(_pa, _lam, _cap, _reb, _tm, mode=_mode)
+                _rows[_label] = _metrics(_s)
+            _rows["0050 基準"] = _metrics(res["bench_cum"])
+            st.dataframe(pd.DataFrame(_rows, index=["年化報酬%","年化波動%","夏普","最大回撤%","期末金額"]).T, use_container_width=True)
+            st.caption("同期間、同成本口徑；ML 若未優於均衡，照實呈現。")
+        with st.expander("📉 風險與成本：回撤圖、周轉率、累計成本"):
+            _dd = (res["port_cum"] - res["port_cum"].cummax()) / res["port_cum"].cummax() * 100
+            _fig = go.Figure(go.Scatter(x=_dd.index, y=_dd, fill='tozeroy', line=dict(color='#e53935')))
+            _fig.update_layout(yaxis_title='回撤 %', height=300, margin=dict(l=10,r=10,t=10,b=10))
+            st.plotly_chart(_fig, use_container_width=True)
+            _tr = res["df_trades"]
+            st.write(f"累計交易成本：{float(_tr['手續費 (TWD)'].sum()):,.0f} 元；總交易金額：{float(_tr['交易金額 (TWD)'].abs().sum()):,.0f} 元；交易筆數：{len(_tr)}")
+        with st.expander("🌪️ 壓力測試（情境模擬，非預測）"):
+            _shocks = {"股市跌20%": {"上市櫃普通股":-0.20,"股票型 / 指數 ETF":-0.20,"高股息 ETF":-0.16,"全球股票 ETF":-0.20,"純政府債券":0.02,"投資等級公司債":-0.03,"抗通膨與原物料":0.05},
+                       "股債齊跌": {"上市櫃普通股":-0.15,"股票型 / 指數 ETF":-0.15,"高股息 ETF":-0.12,"全球股票 ETF":-0.15,"純政府債券":-0.08,"投資等級公司債":-0.10,"抗通膨與原物料":0.0},
+                       "台幣升值10%": {"全球股票 ETF":-0.10,"抗通膨與原物料":-0.10}}
+            _w = dict(zip(res["valid_tickers"], res["weights"]))
+            for _name, _shock in _shocks.items():
+                _loss = sum(_w.get(t,0) * _shock.get(_tm.get(t,""), 0) for t in _w)
+                st.write(f"{_name}：投組估計 {_loss*100:+.2f}%（約 {_cap*_loss:+,.0f} 元）")
+        with st.expander("🧭 決策解釋：為什麼選這幾檔"):
+            _vol = _pa.pct_change().std() * np.sqrt(252)
+            _exp = pd.DataFrame({"標的": res["sens_names"], "ML預測年化%": [round(res["ml_preds"].get(t,0)*100,2) for t in res["valid_tickers"]],
+                "年化波動%": [round(float(_vol[t])*100,2) for t in res["valid_tickers"]],
+                "配置權重%": [round(float(w)*100,2) for w in res["weights"]]})
+            st.dataframe(_exp, use_container_width=True, hide_index=True)
+        with st.expander("👥 問卷對照：保守 vs 積極"):
+            _P, _Q = generate_ml_views(_pa, preds=res["ml_preds"])
+            _cmp = pd.DataFrame({f"λ={l}": optimize_bl_portfolio(_pa, l, _P, _Q)[0] for l in (2.0, 10.0)}, index=res["sens_names"]).round(4)
+            st.dataframe(_cmp, use_container_width=True)
+        with st.expander("🔒 防洩漏測試"):
+            _cut = int(len(_pa) * 0.7)
+            _p1 = ml_predict_all(_pa.iloc[:_cut])
+            _perturbed = _pa.copy(); _perturbed.iloc[_cut:] *= 1.5
+            _p2 = ml_predict_all(_perturbed.iloc[:_cut])
+            _same = all(abs(_p1[t]-_p2[t]) < 1e-9 for t in _p1)
+            st.write(f"竄改 {_pa.index[_cut].date()} 之後價格 ×1.5，該日以前的 ML 預測是否不變：{'✅ 不變，無未來資料洩漏' if _same else '❌ 有差異'}")
+        with st.expander("⬇️ 一鍵匯出（可重現包）"):
+            st.download_button("下載交易帳本 CSV", res["df_trades"].to_csv(index=False).encode('utf-8-sig'), "trades.csv", "text/csv")
+            import json as _json
+            st.download_button("下載參數與指紋 JSON", _json.dumps({"lambda": _lam, "capital": _cap, "rebal_days": _reb,
+                "tickers": res["valid_tickers"], "weights": [float(w) for w in res["weights"]],
+                "sha256": res["hash"], "seed": SEED}, ensure_ascii=False, indent=2), "params.json", "application/json")
     tab1, tab3 = st.tabs(["📜 完整交易紀錄帳本 (初始建倉與再平衡)", "🔒 系統重現率驗證 (SHA-256)"])
 
     with tab1:
