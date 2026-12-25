@@ -502,27 +502,34 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
     return port_series, df_trades
 
 def render_kline(ticker):
-    """自繪K線（紅漲綠跌、MA20/60、成交量），不依賴外部嵌入，任何標的都能顯示。"""
+    """自繪K線：價格佔上80%、成交量下20%，預設顯示近一年，紅漲綠跌。"""
     try:
+        from plotly.subplots import make_subplots
         k = yf.download(ticker, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
         if k is None or k.empty:
             st.warning("查無此標的K線資料。"); return
         if isinstance(k.columns, pd.MultiIndex):
             k.columns = k.columns.get_level_values(0)
-        fig = go.Figure()
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.8, 0.2], vertical_spacing=0.03)
         fig.add_trace(go.Candlestick(x=k.index, open=k['Open'], high=k['High'], low=k['Low'], close=k['Close'],
             increasing_line_color='#e53935', increasing_fillcolor='#e53935',
-            decreasing_line_color='#43a047', decreasing_fillcolor='#43a047', name='K線'))
+            decreasing_line_color='#43a047', decreasing_fillcolor='#43a047', name='K線'), row=1, col=1)
         for w, c in [(20, '#fb8c00'), (60, '#1e88e5')]:
             fig.add_trace(go.Scatter(x=k.index, y=k['Close'].rolling(w).mean(), mode='lines',
-                line=dict(color=c, width=1.2), name=f'MA{w}'))
+                line=dict(color=c, width=1.5), name=f'MA{w}'), row=1, col=1)
         if 'Volume' in k.columns:
-            fig.add_trace(go.Bar(x=k.index, y=k['Volume'], yaxis='y2', marker_color='rgba(150,150,150,0.35)', name='成交量'))
-        fig.update_layout(height=460, xaxis_rangeslider_visible=False,
-            yaxis=dict(title='價格'), yaxis2=dict(overlaying='y', side='right', showgrid=False, title='成交量'),
-            legend=dict(orientation='h'), margin=dict(l=10, r=10, t=10, b=10))
+            colors = ['#e53935' if c >= o else '#43a047' for c, o in zip(k['Close'], k['Open'])]
+            fig.add_trace(go.Bar(x=k.index, y=k['Volume'], marker_color=colors, opacity=0.5, name='成交量'), row=2, col=1)
+        fig.update_layout(height=520, xaxis_rangeslider_visible=False,
+            xaxis=dict(range=[k.index[-252] if len(k) > 252 else k.index[0], k.index[-1]],
+                rangeselector=dict(buttons=[dict(count=3, label='3月', step='month', stepmode='backward'),
+                    dict(count=6, label='6月', step='month', stepmode='backward'),
+                    dict(count=1, label='1年', step='year', stepmode='backward'),
+                    dict(step='all', label='全部')])),
+            yaxis=dict(title='價格'), yaxis2=dict(showticklabels=False),
+            legend=dict(orientation='h'), margin=dict(l=10, r=10, t=30, b=10))
         st.plotly_chart(fig, use_container_width=True)
-        st.caption("紅K上漲、綠K下跌；橘線 MA20、藍線 MA60；灰色柱為成交量。")
+        st.caption("紅K上漲、綠K下跌；橘線 MA20、藍線 MA60；下圖為成交量。可按上方按鈕切換期間。")
     except Exception:
         st.warning("K線圖載入失敗，請稍後再試。")
 
@@ -702,6 +709,14 @@ else:
         )
         fig_pie.update_traces(textposition='inside', textinfo='percent+label')
         st.plotly_chart(fig_pie, use_container_width=True)
+        if not teacher_mode:
+            st.markdown("**為什麼這樣配置？**")
+            _vol_c = res["price_assets"].pct_change().std() * np.sqrt(252)
+            for _i, _t in enumerate(res["valid_tickers"]):
+                _q = res["ml_preds"].get(_t, 0) * 100; _v = float(_vol_c[_t]) * 100; _wgt = float(res["weights"][_i]) * 100
+                if _wgt < 0.5: continue
+                _why = "近期表現穩健、波動較低，所以配置較高" if _q > 15 and _v < 15 else ("近期表現強勁，但波動較大，所以控制配置比例" if _q > 15 else ("近期表現較弱，保留小部分分散風險" if _q < 0 else "表現平穩，作為分散配置的一部分"))
+                st.write(f"- {res['sens_names'][_i]}（{_wgt:.1f}%）：{_why}")
 
     with right_col:
         st.subheader("📈 歷史回測走勢")
@@ -919,6 +934,11 @@ else:
                 "年化波動%": [round(float(_vol[t])*100,2) for t in res["valid_tickers"]],
                 "配置權重%": [round(float(w)*100,2) for w in res["weights"]]})
             st.dataframe(_exp, use_container_width=True, hide_index=True)
+            st.markdown("**怎麼讀這張表：** ML 先依風險調整分數（預測報酬 ÷ 波動度）在各類別選出這 8 檔；權重再由 BL 決定，同時考量預測報酬、波動度與標的間相關性，所以預測最高不一定權重最高，高波動標的會被壓低權重，預測偏低但能分散風險的標的（如黃金）仍保留小部位。")
+            for _i, _t in enumerate(res["valid_tickers"]):
+                _q = res["ml_preds"].get(_t, 0) * 100; _v = float(_vol[_t]) * 100; _wgt = float(res["weights"][_i]) * 100
+                _why = "預測強、波動相對低，權重較高" if _q > 15 and _v < 15 else ("預測強但波動高，BL 壓低權重控風險" if _q > 15 else ("預測偏低，保留小部位分散風險" if _q < 0 else "預測中性，依均衡與分散配置"))
+                st.write(f"- {res['sens_names'][_i]}：預測 {_q:.2f}%、波動 {_v:.2f}%、權重 {_wgt:.2f}% — {_why}")
         with st.expander("👥 問卷對照：保守 vs 積極"):
             _P, _Q = generate_ml_views(_pa, preds=res["ml_preds"])
             _cmp = pd.DataFrame({f"λ={l}": optimize_bl_portfolio(_pa, l, _P, _Q)[0] for l in (2.0, 10.0)}, index=res["sens_names"]).round(4)
