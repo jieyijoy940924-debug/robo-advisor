@@ -905,7 +905,7 @@ else:
                     round(float((r.mean()*252-0.015)/(r.std()*np.sqrt(252))) if r.std()>0 else 0,2),
                     round(float(((series-series.cummax())/series.cummax()).min())*100,2),
                     round(float(series.iloc[-1]))]
-        with st.expander("🧪 消融比較：ML 到底有沒有用"):
+        with st.expander("🧪 消融比較"):
             _rows = {}
             for _label, _mode in [("等權重", "equal"), ("只用市場均衡", "prior"), ("均衡 + ML（現行）", "ml")]:
                 _s, _, _ = walk_forward_backtest(_pa, _lam, _cap, _reb, _tm, mode=_mode)
