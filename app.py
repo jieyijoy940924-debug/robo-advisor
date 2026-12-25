@@ -365,7 +365,7 @@ def ml_select_assets(df_univ, allowed_types, goal_str, preds, forced_ticker=None
 
 def optimize_bl_portfolio(prices, lambda_val, P, Q, omega_mult=10.0):
     rets = prices.pct_change().dropna()
-    cov = rets.cov().values * 252
+    cov = rets.cov().values * 252 + np.eye(len(prices.columns)) * 1e-4
     n = len(prices.columns)
     w_mkt = np.ones(n) / n
     
@@ -377,10 +377,10 @@ def optimize_bl_portfolio(prices, lambda_val, P, Q, omega_mult=10.0):
     # BL 後驗以市場均衡為主、ML 觀點只做小幅傾斜，這是 BL 本身的信心參數
     Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) * omega_mult + np.eye(n) * 1e-6
     
-    inv_tau_cov = np.linalg.inv(tau * cov)
+    inv_tau_cov = np.linalg.pinv(tau * cov)
     inv_omega = np.linalg.inv(Omega)
     
-    M = np.linalg.inv(inv_tau_cov + np.dot(np.dot(P.T, inv_omega), P))
+    M = np.linalg.pinv(inv_tau_cov + np.dot(np.dot(P.T, inv_omega), P))
     E_bl = np.dot(M, np.dot(inv_tau_cov, Pi) + np.dot(np.dot(P.T, inv_omega), Q))
     
     def obj(w):
@@ -542,11 +542,10 @@ else:
         lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol, target_return_pct)
         
         active_forced_t = st.session_state.get("forced_add_ticker", None)
-        # 候選池：問卷勾選類別的全部標的交給 ML 排名，避免清單順序偏差
-        cand_parts = []
-        for _t in selected_product_types:
-            cand_parts.append(df_universe[df_universe['product_type'] == _t])
-        candidate_df = pd.concat(cand_parts).drop_duplicates(subset=["ticker"]) if cand_parts else df_universe.head(12)
+        # 候選池：核心標的清單（全球資產 + 台股權值股），避免下載全台股數千檔造成缺漏與緩慢
+        _core_codes = ["00679B","00687B","00720B","TLT","IEF","LQD","GLD","VTI","0050","0051","0056","00878",
+                       "2330","2317","2454","2308","2382","2881","2882","2412","2303","3711","2891","2886"]
+        candidate_df = df_universe[df_universe['code'].isin(_core_codes) & df_universe['product_type'].isin(selected_product_types)].drop_duplicates(subset=["ticker"])
         if active_forced_t:
             _fm = df_universe[df_universe['ticker'].str.contains(active_forced_t, case=False, na=False) | df_universe['code'].str.contains(active_forced_t, case=False, na=False)]
             if not _fm.empty:
@@ -582,7 +581,7 @@ else:
         close_prices = close_prices.dropna(axis=1, how='all')
         _missing = [t for t in download_list if t not in close_prices.columns]
         if _missing:
-            st.warning(f"以下標的資料下載缺漏，已排除：{', '.join(_missing)}")
+            st.warning(f"有 {len(_missing)} 檔標的資料下載缺漏，已排除：{', '.join(_missing[:10])}")
         if len(close_prices) < 120:
             st.error("可用股價資料不足（少於 120 個交易日），請稍後再試。")
             st.stop()
