@@ -521,12 +521,12 @@ def render_kline(ticker):
             colors = ['#e53935' if c >= o else '#43a047' for c, o in zip(k['Close'], k['Open'])]
             fig.add_trace(go.Bar(x=k.index, y=k['Volume'], marker_color=colors, opacity=0.5, name='成交量'), row=2, col=1)
         fig.update_layout(height=520, xaxis_rangeslider_visible=False,
-            xaxis=dict(range=[k.index[-252] if len(k) > 252 else k.index[0], k.index[-1]],
+            xaxis=dict(range=[k.index[-126] if len(k) > 126 else k.index[0], k.index[-1]], rangebreaks=[dict(bounds=['sat','mon'])],
                 rangeselector=dict(buttons=[dict(count=3, label='3月', step='month', stepmode='backward'),
                     dict(count=6, label='6月', step='month', stepmode='backward'),
                     dict(count=1, label='1年', step='year', stepmode='backward'),
                     dict(step='all', label='全部')])),
-            yaxis=dict(title='價格'), yaxis2=dict(showticklabels=False),
+            yaxis=dict(title='價格'), yaxis2=dict(showticklabels=False), xaxis2=dict(range=[k.index[-126] if len(k) > 126 else k.index[0], k.index[-1]], rangebreaks=[dict(bounds=['sat','mon'])]),
             legend=dict(orientation='h'), margin=dict(l=10, r=10, t=30, b=10))
         st.plotly_chart(fig, use_container_width=True)
         st.caption("紅K上漲、綠K下跌；橘線 MA20、藍線 MA60；下圖為成交量。可按上方按鈕切換期間。")
