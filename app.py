@@ -263,51 +263,119 @@ def dynamic_screen_products(df_univ, allowed_types, goal_str, forced_ticker=None
         
     return selected
 
-def generate_ml_views(prices):
-    views_Q, views_P = [], []
-    for i, col in enumerate(prices.columns):
-        s = prices[col]
+def ml_predict_all(prices):
+    """隨機森林預測每檔未來 60 個交易日報酬，年化後回傳 {ticker: Q}。"""
+    preds = {}
+    for col in prices.columns:
+        s = prices[col].dropna()
         df_feat = pd.DataFrame(index=s.index)
         df_feat['ret1'] = s.pct_change(1)
         df_feat['ret5'] = s.pct_change(5)
         df_feat['ma20'] = s.rolling(20).mean() / s - 1
         df_feat['vol20'] = s.pct_change().rolling(20).std()
-        # 預測未來 60 個交易日（約一季，與每季再平衡節奏一致），不用 20 日短期走勢外推全年
+        # 預測未來 60 個交易日（約一季，與每季再平衡節奏一致）
         df_feat['target'] = s.pct_change(60).shift(-60)
-        df_feat = df_feat.dropna()
-        
-        if len(df_feat) < 60:
-            ml_pred = 0.05
+        # 最新一列特徵沒有未來 60 日答案，保留它做真正的未來預測；
+        # 訓練只用已有答案的列，避免拿約 60 個交易日前的特徵冒充最新氣勢
+        latest_feat = df_feat[['ret1', 'ret5', 'ma20', 'vol20']].dropna().iloc[-1:]
+        df_train = df_feat.dropna()
+        if len(df_train) < 60 or latest_feat.empty:
+            ml_pred = 0.0
         else:
-            X = df_feat[['ret1', 'ret5', 'ma20', 'vol20']]
-            y = df_feat['target']
+            X = df_train[['ret1', 'ret5', 'ma20', 'vol20']]
+            y = df_train['target']
             # 時間序列切分：前 80% 訓練，後 20% 保留不參與訓練
             split = int(len(X) * 0.8)
             rf = RandomForestRegressor(n_estimators=50, random_state=SEED)
             rf.fit(X.iloc[:split], y.iloc[:split])
-            ml_pred = float(rf.predict(X.iloc[-1:])[0])
-            
-        # ML 預測的是未來 60 個交易日報酬，年化後作為 BL 觀點訊號，期間與後驗報酬一致
-        bl_view_q = (1.0 + ml_pred) ** (252.0 / 60.0) - 1.0
-        bl_view_q = float(np.clip(bl_view_q, -0.30, 0.60))
-        views_Q.append(bl_view_q)
-            
-        p_row = np.zeros(len(prices.columns))
-        p_row[i] = 1.0
-        views_P.append(p_row)
-    return np.array(views_P), np.array(views_Q)
+            ml_pred = float(rf.predict(latest_feat)[0])
+        # 年化後作為 BL 觀點 Q，極端值截斷在 -30% 到 60%
+        q = (1.0 + ml_pred) ** (252.0 / 60.0) - 1.0
+        preds[col] = float(np.clip(q, -0.30, 0.60))
+    return preds
 
-def optimize_bl_portfolio(prices, lambda_val, P, Q):
+def ml_evaluate(prices):
+    """後 20% 測試集評估：RMSE/MAE 與預測 0 基準比較、方向正確率。"""
+    rows=[]
+    for col in prices.columns:
+        s_ = prices[col].dropna()
+        df=pd.DataFrame(index=s_.index)
+        df['ret1']=s_.pct_change(1); df['ret5']=s_.pct_change(5)
+        df['ma20']=s_.rolling(20).mean()/s_-1; df['vol20']=s_.pct_change().rolling(20).std()
+        df['target']=s_.pct_change(60).shift(-60); df=df.dropna()
+        if len(df)<100: continue
+        X=df[['ret1','ret5','ma20','vol20']]; y=df['target']; split=int(len(X)*0.8)
+        rf=RandomForestRegressor(n_estimators=50, random_state=SEED)
+        rf.fit(X.iloc[:split],y.iloc[:split]); pred=rf.predict(X.iloc[split:]); actual=y.iloc[split:].values
+        rows.append({"標的":col,"測試RMSE":round(float(np.sqrt(np.mean((pred-actual)**2))),4),
+          "基準RMSE(預測0)":round(float(np.sqrt(np.mean(actual**2))),4),
+          "測試MAE":round(float(np.mean(np.abs(pred-actual))),4),
+          "方向正確率":round(float(np.mean(np.sign(pred)==np.sign(actual))),3)})
+    return pd.DataFrame(rows)
+
+def generate_ml_views(prices, preds=None):
+    if preds is None:
+        preds = ml_predict_all(prices)
+    views_Q = [preds[c] for c in prices.columns]
+    views_P = np.eye(len(prices.columns))
+    return views_P, np.array(views_Q)
+
+def ml_select_assets(df_univ, allowed_types, goal_str, preds, forced_ticker=None, max_assets=8):
+    """ML 負責選股：依問卷目標決定類別優先順序輪流挑，每類挑 ML 預測最高者入選。"""
+    if not allowed_types:
+        allowed_types = df_univ["product_type"].unique().tolist()
+    sub = df_univ[df_univ['product_type'].isin(allowed_types)].copy()
+    sub = sub[sub['ticker'].isin(preds.keys())]
+    sub['ml_q'] = sub['ticker'].map(preds)
+
+    selected_list = []
+    if forced_ticker and forced_ticker.strip():
+        for ft in [f.strip() for f in forced_ticker.split(",") if f.strip()]:
+            m = df_univ[df_univ['ticker'].str.contains(ft, case=False, na=False) | df_univ['code'].str.contains(ft, case=False, na=False)]
+            if not m.empty and m.iloc[0]['ticker'] in preds:
+                row = m.iloc[0].to_dict()
+                if row['ticker'] not in [r['ticker'] for r in selected_list]:
+                    selected_list.append(row)
+
+    if goal_str == "追求最大資本利得":
+        priority_order = ["上市櫃普通股", "全球股票 ETF", "股票型 / 指數 ETF", "抗通膨與原物料", "高股息 ETF", "投資等級公司債", "純政府債券"]
+    elif goal_str == "穩健配息與抗通膨":
+        priority_order = ["純政府債券", "投資等級公司債", "高股息 ETF", "抗通膨與原物料", "股票型 / 指數 ETF", "全球股票 ETF", "上市櫃普通股"]
+    else:
+        priority_order = ["股票型 / 指數 ETF", "純政府債券", "全球股票 ETF", "投資等級公司債", "高股息 ETF", "上市櫃普通股", "抗通膨與原物料"]
+    active_types = [t for t in priority_order if t in allowed_types]
+    for t in allowed_types:
+        if t not in active_types:
+            active_types.append(t)
+
+    idx = 0
+    while len(selected_list) < max_assets and active_types:
+        curr_type = active_types[idx % len(active_types)]
+        pool = sub[sub['product_type'] == curr_type]
+        pool = pool[~pool['ticker'].isin([r['ticker'] for r in selected_list])]
+        if len(pool) > 0:
+            # 同類別中挑 ML 預測最高者，不再依清單順序
+            best = pool.sort_values('ml_q', ascending=False).iloc[0]
+            selected_list.append(best.drop(labels=['ml_q']).to_dict())
+        else:
+            active_types.remove(curr_type)
+            continue
+        idx += 1
+    return pd.DataFrame(selected_list)
+
+def optimize_bl_portfolio(prices, lambda_val, P, Q, omega_mult=10.0):
     rets = prices.pct_change().dropna()
     cov = rets.cov().values * 252
     n = len(prices.columns)
     w_mkt = np.ones(n) / n
     
-    Pi = lambda_val * np.dot(cov, w_mkt)
+    # Pi 用固定市場風險係數 2.5（BL 文獻常用值），不用使用者 λ，
+    # 否則 Pi 與效用最佳化同 λ 會互相抵銷，問卷幾乎不影響配置
+    Pi = 2.5 * np.dot(cov, w_mkt)
     tau = 0.05
     # 觀點不確定性 Omega 放大為標準設定的 10 倍：對 ML 預測信心低，
     # BL 後驗以市場均衡為主、ML 觀點只做小幅傾斜，這是 BL 本身的信心參數
-    Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) * 10.0 + np.eye(n) * 1e-6
+    Omega = np.diag(np.diag(np.dot(np.dot(P, tau * cov), P.T))) * omega_mult + np.eye(n) * 1e-6
     
     inv_tau_cov = np.linalg.inv(tau * cov)
     inv_omega = np.linalg.inv(Omega)
@@ -325,12 +393,48 @@ def optimize_bl_portfolio(prices, lambda_val, P, Q):
     res = minimize(obj, w_mkt, method='SLSQP', bounds=bounds, constraints=cons)
     return res.x, E_bl, Q
 
+def sell_tax_rate(ticker, product_type):
+    if product_type == "上市櫃普通股": return 0.003
+    if product_type in ("股票型 / 指數 ETF", "高股息 ETF", "全球股票 ETF"): return 0.001 if ticker.endswith((".TW",".TWO")) else 0.0
+    return 0.0
+
+def walk_forward_backtest(prices, lambda_val, init_capital, rebal_interval, type_map, est_window=252):
+    """樣本外回測：每期只用當時以前資料估計 ML 觀點與 BL 權重，持有下一期。
+    成本含手續費 0.1425%、賣出證交稅、滑價假設 0.05%。"""
+    fee_rate, slippage = 0.001425, 0.0005
+    tickers = list(prices.columns); n = len(tickers)
+    shares = np.zeros(n); records = []; values = {}; weights = np.ones(n)/n
+    start = min(est_window, max(120, len(prices)//3))
+    for i in range(start, len(prices)):
+        if (i - start) % rebal_interval == 0:
+            hist = prices.iloc[:i]
+            preds = ml_predict_all(hist)
+            P, Q = generate_ml_views(hist, preds=preds)
+            weights, _, _ = optimize_bl_portfolio(hist, lambda_val, P, Q)
+            px = prices.iloc[i].values
+            total = float(np.sum(shares * px)) if shares.sum() > 0 else init_capital
+            target_val = total * weights
+            for j, t in enumerate(tickers):
+                cur_val = shares[j] * px[j]; diff = target_val[j] - cur_val
+                if abs(diff) < 1: continue
+                cost_rate = fee_rate + slippage + (sell_tax_rate(t, type_map.get(t,"")) if diff < 0 else 0.0)
+                fee = abs(diff) * cost_rate
+                trade_shares = (diff - np.sign(diff)*fee) / px[j] if diff > 0 else diff / px[j]
+                shares[j] += trade_shares
+                records.append({"交易日期": prices.index[i].strftime("%Y-%m-%d"),
+                  "交易類型": "初始建倉 (Initial Buy)" if i == start else "再平衡 (Rebalance)",
+                  "標的代號": t, "配置權重 (%)": round(weights[j]*100,2),
+                  "成交股數": round(trade_shares,2), "成交均價": round(float(px[j]),2),
+                  "交易金額 (TWD)": round(float(diff),2), "手續費 (TWD)": round(float(fee),2)})
+        values[prices.index[i]] = float(np.sum(shares * prices.iloc[i].values))
+    return pd.Series(values), pd.DataFrame(records), weights
+
 def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval):
     dates = prices.index
     n_days = len(dates)
     
     cash = 0.0
-    shares = (init_capital * weights) / prices.iloc[0].values
+    shares = np.zeros(len(prices.columns))
     
     portfolio_values = []
     trade_records = []
@@ -338,6 +442,10 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
     
     for i, t in enumerate(prices.columns):
         alloc = init_capital * weights[i]
+        # 手續費從建倉金額中扣除，實際買進金額 = 配置金額 / (1 + 費率)
+        amount = alloc / (1.0 + fee_rate)
+        fee = amount * fee_rate
+        shares[i] = amount / prices[t].iloc[0]
         trade_records.append({
             "交易日期": dates[0].strftime("%Y-%m-%d"),
             "交易類型": "初始建倉 (Initial Buy)",
@@ -345,7 +453,8 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
             "配置權重 (%)": round(weights[i] * 100, 2),
             "成交股數": round(shares[i], 2),
             "成交均價": round(prices[t].iloc[0], 2),
-            "手續費 (TWD)": round(alloc * fee_rate, 2)
+            "交易金額 (TWD)": round(amount, 2),
+            "手續費 (TWD)": round(fee, 2)
         })
         
     for day_idx in range(n_days):
@@ -357,6 +466,7 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
             target_vals = current_val * weights
             current_vals_per_asset = shares * current_prices
             diff_vals = target_vals - current_vals_per_asset
+            total_fee = 0.0
             
             for i, t in enumerate(prices.columns):
                 p_price = current_prices[i]
@@ -364,6 +474,7 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
                 if abs(d_val) > 1000:
                     trade_shares = d_val / p_price
                     fee = abs(d_val) * fee_rate
+                    total_fee += fee
                     action_type = "再平衡買進 (Rebalance Buy)" if d_val > 0 else "再平衡賣出 (Rebalance Sell)"
                     shares[i] += trade_shares
                     
@@ -374,8 +485,12 @@ def run_backtest_with_rebalancing(prices, weights, init_capital, rebal_interval)
                         "配置權重 (%)": round(weights[i] * 100, 2),
                         "成交股數": round(trade_shares, 2),
                         "成交均價": round(p_price, 2),
+                        "交易金額 (TWD)": round(d_val, 2),
                         "手續費 (TWD)": round(fee, 2)
                     })
+            # 再平衡手續費從投組資產中扣除（依持股比例縮減），不是只記錄
+            if total_fee > 0 and current_val > total_fee:
+                shares = shares * ((current_val - total_fee) / current_val)
                     
     port_series = pd.Series(portfolio_values, index=dates)
     df_trades = pd.DataFrame(trade_records)
@@ -427,11 +542,30 @@ else:
         lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol, target_return_pct)
         
         active_forced_t = st.session_state.get("forced_add_ticker", None)
-        selected_df = dynamic_screen_products(df_universe, selected_product_types, goal, forced_ticker=active_forced_t, max_assets=8)
-        tickers = selected_df["ticker"].tolist()
+        # 候選池：問卷勾選類別的全部標的交給 ML 排名，避免清單順序偏差
+        cand_parts = []
+        for _t in selected_product_types:
+            cand_parts.append(df_universe[df_universe['product_type'] == _t])
+        candidate_df = pd.concat(cand_parts).drop_duplicates(subset=["ticker"]) if cand_parts else df_universe.head(12)
+        if active_forced_t:
+            _fm = df_universe[df_universe['ticker'].str.contains(active_forced_t, case=False, na=False) | df_universe['code'].str.contains(active_forced_t, case=False, na=False)]
+            if not _fm.empty:
+                candidate_df = pd.concat([candidate_df, _fm.head(1)]).drop_duplicates(subset=["ticker"])
+        tickers = candidate_df["ticker"].tolist()
         
-        download_list = list(set(tickers + ["0050.TW"]))
-        raw_data = yf.download(download_list, start="2022-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+        download_list = list(set(tickers + ["0050.TW", "USDTWD=X"]))
+        # 資料防呆：下載失敗自動重試，空資料不進計算，避免 IndexError 崩潰
+        raw_data = None
+        for _attempt in range(3):
+            try:
+                raw_data = yf.download(download_list, start="2021-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+            except Exception:
+                raw_data = None
+            if raw_data is not None and len(raw_data) > 0:
+                break
+        if raw_data is None or len(raw_data) == 0:
+            st.error("股價資料下載失敗（已重試 3 次），請稍後再按一次執行。")
+            st.stop()
         
         if isinstance(raw_data.columns, pd.MultiIndex):
             if 'Close' in raw_data.columns.levels[0]:
@@ -445,22 +579,46 @@ else:
             close_prices = close_prices.to_frame()
             
         close_prices = close_prices.ffill().bfill().dropna(how='all')
+        close_prices = close_prices.dropna(axis=1, how='all')
+        _missing = [t for t in download_list if t not in close_prices.columns]
+        if _missing:
+            st.warning(f"以下標的資料下載缺漏，已排除：{', '.join(_missing)}")
+        if len(close_prices) < 120:
+            st.error("可用股價資料不足（少於 120 個交易日），請稍後再試。")
+            st.stop()
         
-        valid_tickers = [t for t in tickers if t in close_prices.columns]
-        if not valid_tickers:
+        # 海外標的以美元計價，乘 USDTWD 換算台幣
+        if "USDTWD=X" in close_prices.columns:
+            _fx = close_prices["USDTWD=X"]
+            for _t in list(close_prices.columns):
+                if not (_t.endswith(".TW") or _t.endswith(".TWO") or _t == "USDTWD=X"):
+                    close_prices[_t] = close_prices[_t] * _fx
+            close_prices = close_prices.drop(columns=["USDTWD=X"])
+        cand_tickers = [t for t in tickers if t in close_prices.columns]
+        if not cand_tickers:
             st.error("錯誤：選取的標的未能成功取得歷史報價數據，請嘗試勾選其他產品種類或重新執行。")
             st.stop()
-            
+
+        # ML 先對候選池逐檔預測，再負責選股；BL 之後負責分錢
+        ml_preds = ml_predict_all(close_prices[cand_tickers])
+        _vol = close_prices[cand_tickers].pct_change().std() * np.sqrt(252)
+        ml_scores = {t: ml_preds[t] / max(_vol[t], 0.01) for t in cand_tickers}
+        selected_df = ml_select_assets(df_universe, selected_product_types, goal, ml_scores, forced_ticker=active_forced_t, max_assets=8)
+        valid_tickers = [t for t in selected_df["ticker"].tolist() if t in close_prices.columns]
         price_assets = close_prices[valid_tickers].dropna()
+        if len(valid_tickers) < 3 or len(price_assets) < 120:
+            st.error("入選標的可用資料不足，無法計算配置，請稍後再試或調整產品種類。")
+            st.stop()
         benchmark_series = close_prices["0050.TW"] if "0050.TW" in close_prices.columns else price_assets.iloc[:, 0]
-        
-        P_views, Q_views = generate_ml_views(price_assets)
+
+        P_views, Q_views = generate_ml_views(price_assets, preds=ml_preds)
         weights, E_bl, Q_views = optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views)
         
         interval_map = {"每季 (約63日)": 63, "每半年 (約126日)": 126, "每年 (約252日)": 252}
         rebal_days = interval_map.get(rebalance_freq, 63)
         
-        port_cum, df_trades = run_backtest_with_rebalancing(price_assets, weights, capital, rebal_days)
+        _type_map_tmp = dict(zip(selected_df["ticker"], selected_df["product_type"]))
+        port_cum, df_trades, _wf_w = walk_forward_backtest(price_assets, lambda_val, capital, rebal_days, _type_map_tmp)
         
         bench_daily_ret = benchmark_series.pct_change().dropna()
         common_idx = port_cum.index.intersection(bench_daily_ret.index)
@@ -499,7 +657,10 @@ else:
             "name_map": name_map,
             "weights": weights,
             "Q_views": Q_views,
-            "E_bl": E_bl
+            "E_bl": E_bl,
+            "ml_eval": ml_evaluate(price_assets),
+            "sensitivity": {f"Omega x{m}": optimize_bl_portfolio(price_assets, lambda_val, P_views, Q_views, omega_mult=m)[0] for m in (1.0, 10.0, 100.0)},
+            "sens_names": selected_df["name"].tolist(),
         }
     
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -509,6 +670,12 @@ else:
     col4.metric("夏普值 (Sharpe Ratio)", f"{res['sharpe']:.2f}")
     col5.metric("歷史最大回撤 (MDD)", f"{res['mdd']*100:.2f}%")
 
+    with st.expander("🧠 ML 測試集評估（後 20% 資料，未參與訓練）"):
+        st.dataframe(res["ml_eval"], use_container_width=True, hide_index=True)
+        _sens = pd.DataFrame(res["sensitivity"], index=res["sens_names"]).round(4)
+        st.write("BL 信心敏感度（不同 Omega 倍數下的權重，x10 為現行設定）：")
+        st.dataframe(_sens, use_container_width=True)
+        st.caption("RMSE 越低越好；若測試 RMSE 高於基準（預測 0），代表 ML 預測未優於不預測，僅作觀點傾斜使用。回測採 walk-forward 樣本外方式，每期只用當時以前資料估計權重。")
     st.divider()
 
     left_col, right_col = st.columns([1, 1.5])
@@ -693,7 +860,7 @@ else:
 
     with tab1:
         st.markdown("下表記錄了投資組合自起始日起的 **初始建倉** 以及後續依照時間推移觸發的 **定期再平衡買賣記錄**：")
-        st.dataframe(res["df_trades"][["交易日期", "交易類型", "標的代號", "標的名稱", "產品種類", "配置權重 (%)", "成交股數", "成交均價", "手續費 (TWD)"]], use_container_width=True, hide_index=True)
+        st.dataframe(res["df_trades"][["交易日期", "交易類型", "標的代號", "標的名稱", "產品種類", "配置權重 (%)", "成交股數", "成交均價", "交易金額 (TWD)", "手續費 (TWD)"]], use_container_width=True, hide_index=True)
 
     with tab3:
         st.success("系統已鎖定隨機種子、Black-Litterman 觀點融合理論及動態資產分配引擎，確保每次執行的數位指紋百分之百一致。")
