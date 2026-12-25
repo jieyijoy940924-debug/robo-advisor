@@ -505,7 +505,7 @@ def render_kline(ticker):
     """自繪K線：價格佔上80%、成交量下20%，預設顯示近一年，紅漲綠跌。"""
     try:
         from plotly.subplots import make_subplots
-        k = yf.download(ticker, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+        k = yf.download(ticker, start="2021-01-01", end="2026-01-01", auto_adjust=True, progress=False)
         if k is None or k.empty:
             st.warning("查無此標的K線資料。"); return
         if isinstance(k.columns, pd.MultiIndex):
@@ -756,7 +756,7 @@ else:
 
         fc1, fc2 = st.columns([1, 1])
         with fc1:
-            st.markdown(f"#### 📉 {forced_name} K線圖（近兩年）")
+            st.markdown(f"#### 📉 {forced_name} K線圖（近五年）")
             render_kline(forced_ticker_str)
         with fc2:
             try:
@@ -847,7 +847,7 @@ else:
 
         c_col1, c_col2 = st.columns([1, 1])
         with c_col1:
-            st.markdown(f"#### 📉 {chosen_trait_label} K線圖（近兩年）")
+            st.markdown(f"#### 📉 {chosen_trait_label} K線圖（近五年）")
             render_kline(chosen_trait_ticker)
             
         with c_col2:
