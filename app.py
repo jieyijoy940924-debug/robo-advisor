@@ -162,6 +162,8 @@ df_universe = load_comprehensive_universe()
 # 2. 側邊欄：完整 KYC 問卷與多選查詢條件
 # ==========================================
 st.sidebar.title("🏦 智能理財與產品配置設定")
+view_mode = st.sidebar.radio("介面模式", ["👤 客戶介面", "🎓 老師介面（運作邏輯）"])
+teacher_mode = view_mode.startswith("🎓")
 st.sidebar.markdown("請填寫以下問卷設定您的投資屬性與查詢條件：")
 
 capital = st.sidebar.number_input("1. 初始投資金額 (TWD)", min_value=50000, max_value=100000000, value=1000000, step=50000)
@@ -669,7 +671,8 @@ else:
     col4.metric("夏普值 (Sharpe Ratio)", f"{res['sharpe']:.2f}")
     col5.metric("歷史最大回撤 (MDD)", f"{res['mdd']*100:.2f}%")
 
-    with st.expander("🧠 ML 測試集評估（後 20% 資料，未參與訓練）"):
+    if teacher_mode:
+     with st.expander("🧠 ML 測試集評估（後 20% 資料，未參與訓練）"):
         st.dataframe(res["ml_eval"], use_container_width=True, hide_index=True)
         _sens = pd.DataFrame(res["sensitivity"], index=res["sens_names"]).round(4)
         st.write("BL 信心敏感度（不同 Omega 倍數下的權重，x10 為現行設定）：")
@@ -733,15 +736,23 @@ else:
 
         fc1, fc2 = st.columns([1, 1])
         with fc1:
-            st.markdown(f"#### 📉 {forced_name} 即時 TradingView K線圖")
-            render_tradingview_widget(forced_tv)
+            st.markdown(f"#### 📉 {forced_name} K線圖（近兩年）")
+            try:
+                _k = yf.download(forced_ticker_str, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
+                if isinstance(_k.columns, pd.MultiIndex):
+                    _k.columns = _k.columns.get_level_values(0)
+                _fig = go.Figure(data=[go.Candlestick(x=_k.index, open=_k['Open'], high=_k['High'], low=_k['Low'], close=_k['Close'])])
+                _fig.update_layout(xaxis_rangeslider_visible=False, height=420, margin=dict(l=10,r=10,t=10,b=10))
+                st.plotly_chart(_fig, use_container_width=True)
+            except Exception:
+                st.warning("K線圖載入失敗，請稍後再試。")
         with fc2:
             try:
                 f_raw = yf.download(forced_ticker_str, start="2024-01-01", end="2026-01-01", auto_adjust=True, progress=False)
                 if not f_raw.empty:
                     f_close = f_raw['Close'].iloc[:, 0] if isinstance(f_raw.columns, pd.MultiIndex) else f_raw['Close']
                     f_ret = f_close.pct_change().dropna()
-                    f_ann_ret = f_ret.mean() * 252
+                    f_ann_ret = (f_close.iloc[-1] / f_close.iloc[0]) ** (252 / len(f_close)) - 1
                     f_ann_vol = f_ret.std() * np.sqrt(252)
                     
                     st.info(f"**【指定標的量化數據評估】**\n- 代號：`{forced_code_raw}`\n- 近期年化報酬率：`{f_ann_ret*100:.2f}%`\n- 近期年化波動率：`{f_ann_vol*100:.2f}%`")
@@ -807,8 +818,12 @@ else:
         matched_query_df = df_universe
 
     if not matched_query_df.empty:
-        display_table = matched_query_df[["code", "name", "industry", "risk_level", "div_yield", "growth_rate", "beta"]].copy()
-        display_table.columns = ["代號", "標的名稱", "產業分類", "風險級別 (波動率參考)", "預估殖利率", "成長率分級", "Beta 值 (市場敏感度)"]
+        if teacher_mode:
+            display_table = matched_query_df[["code", "name", "industry", "risk_level", "div_yield", "growth_rate", "beta"]].copy()
+            display_table.columns = ["代號", "標的名稱", "產業分類", "風險級別 (參考標籤)", "殖利率標籤 (參考)", "成長率標籤 (參考)", "Beta (參考標籤)"]
+        else:
+            display_table = matched_query_df[["code", "name", "industry"]].copy()
+            display_table.columns = ["代號", "標的名稱", "產業分類"]
         st.dataframe(display_table, use_container_width=True, hide_index=True)
         
         trait_ticker_options = dict(zip(matched_query_df["name"] + " (" + matched_query_df["ticker"] + ")", matched_query_df["ticker"]))
@@ -830,7 +845,7 @@ else:
                 if not single_raw.empty:
                     s_close = single_raw['Close'].iloc[:, 0] if isinstance(single_raw.columns, pd.MultiIndex) else single_raw['Close']
                     s_ret = s_close.pct_change().dropna()
-                    s_ann_ret = s_ret.mean() * 252
+                    s_ann_ret = (s_close.iloc[-1] / s_close.iloc[0]) ** (252 / len(s_close)) - 1
                     s_ann_vol = s_ret.std() * np.sqrt(252)
                     
                     st.info(f"**【歷史回測量化診斷】**\n- 近期年化報酬率：`{s_ann_ret*100:.2f}%`\n- 近期年化波動率：`{s_ann_vol*100:.2f}%`")
@@ -855,6 +870,19 @@ else:
 
     st.divider()
 
+    if teacher_mode:
+        with st.expander("🎓 運作邏輯說明（老師介面）", expanded=True):
+            st.markdown("""
+**流程**：問卷 → 風險趨避 λ（期望報酬只影響 λ，不進報酬預測）→ ML 選股 → Black-Litterman 分錢 → walk-forward 樣本外回測 → 交易帳本與 SHA-256 指紋。
+
+**ML 選股**：隨機森林（50 棵樹、種子固定），特徵為 1 日／5 日報酬、20 日均線偏離、20 日波動，預測未來 60 個交易日報酬；前 80% 訓練、後 20% 測試評估；以風險調整分數（預測報酬 ÷ 波動度）在各類別排名選股，共 8 檔。候選池為核心標的清單（全球資產＋台股權值股）。
+
+**BL 分錢**：均衡報酬 Pi = 2.5 × Σ × 等權重（固定市場係數，避免與使用者 λ 抵銷）；ML 觀點 Q 為 60 日預測年化、截斷 -30%～60%；觀點不確定性 Omega 放大 10 倍表示低信心；後驗報酬進效用最佳化（λ 為使用者風險趨避、單檔上限 45%）。
+
+**回測**：資料 2021–2025 五年；第一年估計期，之後每季只用當時以前資料重新估計權重（walk-forward，無未來資料洩漏）；成本含手續費 0.1425%、賣出證交稅（普通股 0.3%、台股 ETF 0.1%）、滑價假設 0.05%；海外標的以 USDTWD 換算。
+
+**限制**：ML 只看價格動能、未看財報新聞；等權重均衡非市值權重；回測績效落後 0050，定位為低波動分散配置，非打敗大盤；種子固定但即時資料變動時指紋會變。
+""")
     tab1, tab3 = st.tabs(["📜 完整交易紀錄帳本 (初始建倉與再平衡)", "🔒 系統重現率驗證 (SHA-256)"])
 
     with tab1:
