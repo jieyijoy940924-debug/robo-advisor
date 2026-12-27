@@ -265,6 +265,60 @@ def dynamic_screen_products(df_univ, allowed_types, goal_str, forced_ticker=None
         
     return selected
 
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def download_prices_batched(tickers_tuple):
+    frames = []
+    tickers = list(tickers_tuple)
+    for i in range(0, len(tickers), 250):
+        batch = tickers[i:i+250]
+        for _attempt in range(2):
+            try:
+                raw = yf.download(batch, start="2021-01-01", end="2026-01-01", auto_adjust=True, progress=False, threads=True)
+            except Exception:
+                raw = None
+            if raw is not None and len(raw) > 0:
+                break
+        if raw is None or len(raw) == 0:
+            continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            close = raw['Close'] if 'Close' in raw.columns.levels[0] else raw.xs('Close', axis=1, level=1)
+        else:
+            close = raw['Close'] if 'Close' in raw.columns else raw
+        if isinstance(close, pd.Series):
+            close = close.to_frame(name=batch[0])
+        frames.append(close)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, axis=1)
+    out = out.loc[:, ~out.columns.duplicated()]
+    return out
+
+def prescreen_market(close_prices, candidate_df, per_type=12, min_obs=180):
+    """全市場初篩：資料有多長用多長，至少 180 個交易日；
+    以近 60 日動能除以波動度做風險調整分數，每類別取前 per_type 名進 ML。"""
+    cols = [t for t in candidate_df["ticker"] if t in close_prices.columns]
+    px = close_prices[cols]
+    obs = px.notna().sum()
+    cols = [c for c in cols if obs[c] >= min_obs]
+    if not cols:
+        return []
+    px = px[cols]
+    mom60 = px.iloc[-1] / px.shift(60).iloc[-1] - 1
+    vol = px.pct_change().std() * np.sqrt(252)
+    score = (mom60 / vol.replace(0, np.nan)).dropna()
+    type_map = dict(zip(candidate_df["ticker"], candidate_df["product_type"]))
+    keep = []
+    for t in score.index:
+        pass
+    by_type = {}
+    for t, sc in score.items():
+        by_type.setdefault(type_map.get(t, ""), []).append((t, sc))
+    for typ, items in by_type.items():
+        items.sort(key=lambda x: x[1], reverse=True)
+        keep.extend([t for t, _ in items[:per_type]])
+    return keep
+
 def ml_predict_all(prices):
     """隨機森林預測每檔未來 60 個交易日報酬，年化後回傳 {ticker: Q}。"""
     preds = {}
@@ -554,57 +608,38 @@ else:
         lambda_val = compute_risk_aversion(goal, horizon, max_drawdown_tol, target_return_pct)
         
         active_forced_t = st.session_state.get("forced_add_ticker", None)
-        # 候選池：核心標的清單（全球資產 + 台股權值股），避免下載全台股數千檔造成缺漏與緩慢
-        _core_codes = ["00679B","00687B","00720B","TLT","IEF","LQD","GLD","VTI","0050","0051","0056","00878",
-                       "2330","2317","2454","2308","2382","2881","2882","2412","2303","3711","2891","2886"]
-        candidate_df = df_universe[df_universe['code'].isin(_core_codes) & df_universe['product_type'].isin(selected_product_types)].drop_duplicates(subset=["ticker"])
+        # 候選池：整個台股市場（上市櫃普通股與 ETF）＋海外 ETF，依問卷勾選的產品種類
+        candidate_df = df_universe[df_universe['product_type'].isin(selected_product_types)].drop_duplicates(subset=["ticker"])
         if active_forced_t:
             _fm = df_universe[df_universe['ticker'].str.contains(active_forced_t, case=False, na=False) | df_universe['code'].str.contains(active_forced_t, case=False, na=False)]
             if not _fm.empty:
                 candidate_df = pd.concat([candidate_df, _fm.head(1)]).drop_duplicates(subset=["ticker"])
         tickers = candidate_df["ticker"].tolist()
-        
-        download_list = list(set(tickers + ["0050.TW", "USDTWD=X"]))
-        # 資料防呆：下載失敗自動重試，空資料不進計算，避免 IndexError 崩潰
-        raw_data = None
-        for _attempt in range(3):
-            try:
-                raw_data = yf.download(download_list, start="2021-01-01", end="2026-01-01", auto_adjust=True, progress=False)
-            except Exception:
-                raw_data = None
-            if raw_data is not None and len(raw_data) > 0:
-                break
-        if raw_data is None or len(raw_data) == 0:
-            st.error("股價資料下載失敗（已重試 3 次），請稍後再按一次執行。")
+        download_list = tuple(sorted(set(tickers + ["0050.TW", "USDTWD=X"])))
+        close_prices = download_prices_batched(download_list)
+        if close_prices is None or len(close_prices) == 0:
+            st.error("股價資料下載失敗，請稍後再按一次執行。")
             st.stop()
-        
-        if isinstance(raw_data.columns, pd.MultiIndex):
-            if 'Close' in raw_data.columns.levels[0]:
-                close_prices = raw_data['Close']
-            else:
-                close_prices = raw_data.xs('Close', axis=1, level=1)
-        else:
-            close_prices = raw_data['Close'] if 'Close' in raw_data.columns else raw_data
-            
-        if isinstance(close_prices, pd.Series):
-            close_prices = close_prices.to_frame()
-            
-        close_prices = close_prices.ffill().bfill().dropna(how='all')
+        close_prices = close_prices.ffill().dropna(how='all')
         close_prices = close_prices.dropna(axis=1, how='all')
-        _missing = [t for t in download_list if t not in close_prices.columns]
-        if _missing:
-            st.warning(f"有 {len(_missing)} 檔標的資料下載缺漏，已排除：{', '.join(_missing[:10])}")
+        _got = len([t for t in tickers if t in close_prices.columns])
         if len(close_prices) < 120:
             st.error("可用股價資料不足（少於 120 個交易日），請稍後再試。")
             st.stop()
-        
-        # 海外標的以美元計價，乘 USDTWD 換算台幣
         if "USDTWD=X" in close_prices.columns:
             _fx = close_prices["USDTWD=X"]
             for _t in list(close_prices.columns):
                 if not (_t.endswith(".TW") or _t.endswith(".TWO") or _t == "USDTWD=X"):
                     close_prices[_t] = close_prices[_t] * _fx
             close_prices = close_prices.drop(columns=["USDTWD=X"])
+        # 全市場初篩後，ML 只對每類前 12 名逐檔預測（指定加入的標的必保留）
+        _keep = prescreen_market(close_prices, candidate_df, per_type=12)
+        if active_forced_t:
+            _fm2 = candidate_df[candidate_df['ticker'].str.contains(active_forced_t, case=False, na=False) | candidate_df['code'].str.contains(active_forced_t, case=False, na=False)]
+            for _t in _fm2["ticker"].tolist()[:1]:
+                if _t in close_prices.columns and _t not in _keep:
+                    _keep.append(_t)
+        tickers = _keep
         cand_tickers = [t for t in tickers if t in close_prices.columns]
         if not cand_tickers:
             st.error("錯誤：選取的標的未能成功取得歷史報價數據，請嘗試勾選其他產品種類或重新執行。")
@@ -616,7 +651,13 @@ else:
         ml_scores = {t: ml_preds[t] / max(_vol[t], 0.01) for t in cand_tickers}
         selected_df = ml_select_assets(df_universe, selected_product_types, goal, ml_scores, forced_ticker=active_forced_t, max_assets=8)
         valid_tickers = [t for t in selected_df["ticker"].tolist() if t in close_prices.columns]
-        price_assets = close_prices[valid_tickers].dropna()
+        while len(valid_tickers) > 3:
+            _pa_try = close_prices[valid_tickers].ffill().dropna()
+            if len(_pa_try) >= 120:
+                break
+            _shortest = close_prices[valid_tickers].notna().sum().idxmin()
+            valid_tickers.remove(_shortest)
+        price_assets = close_prices[valid_tickers].ffill().dropna()
         if len(valid_tickers) < 3 or len(price_assets) < 120:
             st.error("入選標的可用資料不足，無法計算配置，請稍後再試或調整產品種類。")
             st.stop()
