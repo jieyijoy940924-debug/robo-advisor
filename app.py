@@ -294,8 +294,8 @@ def download_prices_batched(tickers_tuple):
     out = out.loc[:, ~out.columns.duplicated()]
     return out
 
-def prescreen_market(close_prices, candidate_df, per_type=12, min_obs=180):
-    """全市場初篩：資料有多長用多長，至少 180 個交易日；
+def prescreen_market(close_prices, candidate_df, per_type=12, min_obs=756):
+    """全市場初篩：資料有多長用多長，至少 756 個交易日（約三年），確保回測期間夠長；
     以近 60 日動能除以波動度做風險調整分數，每類別取前 per_type 名進 ML。"""
     cols = [t for t in candidate_df["ticker"] if t in close_prices.columns]
     px = close_prices[cols]
@@ -928,7 +928,7 @@ else:
             st.markdown("""
 **流程**：問卷 → 風險趨避 λ（期望報酬只影響 λ，不進報酬預測）→ ML 選股 → Black-Litterman 分錢 → walk-forward 樣本外回測 → 交易帳本與 SHA-256 指紋。
 
-**ML 選股**：隨機森林（50 棵樹、種子固定），特徵為 1 日／5 日報酬、20 日均線偏離、20 日波動，預測未來 60 個交易日報酬；前 80% 訓練、後 20% 測試評估；以風險調整分數（預測報酬 ÷ 波動度）在各類別排名選股，共 8 檔。候選池為核心標的清單（全球資產＋台股權值股）。
+**ML 選股**：隨機森林（50 棵樹、種子固定），特徵為 1 日／5 日報酬、20 日均線偏離、20 日波動，預測未來 60 個交易日報酬；前 80% 訓練、後 20% 測試評估；以風險調整分數（預測報酬 ÷ 波動度）在各類別排名選股，共 8 檔。候選池為整個台股市場加海外 ETF，先初篩每類前 12 名。
 
 **BL 分錢**：均衡報酬 Pi = 2.5 × Σ × 等權重（固定市場係數，避免與使用者 λ 抵銷）；ML 觀點 Q 為 60 日預測年化、截斷 -30%～60%；觀點不確定性 Omega 放大 10 倍表示低信心；後驗報酬進效用最佳化（λ 為使用者風險趨避、單檔上限 45%）。
 
